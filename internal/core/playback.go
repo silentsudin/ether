@@ -245,6 +245,9 @@ type DecideOptions struct {
 	ToneMapMaxHeight, ToneMapMaxBitrateKbps int
 	// DisableVideoTranscode prevents optional enhancement from promoting direct playback.
 	DisableVideoTranscode bool
+	// DisableDolbyVisionConversion retries an output profile that rejected
+	// the delivered Dolby Vision 8.1 stream (remux or encode).
+	DisableDolbyVisionConversion bool
 
 	DirectPlay       bool     // client allows direct play
 	DirectStream     bool     // client allows remux

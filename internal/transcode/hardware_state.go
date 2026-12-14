@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 type hardwareState struct {
 	ffmpeg                  string
 	ffprobe                 string
+	doviTool                string
 	version                 string
 	hw                      core.HWAccel
 	reason                  string
@@ -441,7 +443,9 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		feat.vaapiToneMap = newVAAPIToneMapper(decode, probeDetector, feat, hw, ffprobe, m.tempDir)
 	}
 
+	doviTool, _ := f.find("dovi_tool", "", filepath.Dir(ffmpeg))
 	st := &hardwareState{
+		doviTool:                doviTool,
 		ffmpeg:                  ffmpeg,
 		ffprobe:                 ffprobe,
 		version:                 version,

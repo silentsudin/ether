@@ -1154,6 +1154,7 @@ func (s *Session) startRunWithDemandLocked(ctx context.Context, seg int, bigProb
 		startLog = startLog.With("pid", identity.PID())
 	}
 	s.cur = r
+	s.startDVRunLocked(r)
 	started = true
 	// A previous run's EOF does not bound the replacement. The copy of a
 	// short title can finish before a governor clamp restarts at an earlier
@@ -1273,6 +1274,7 @@ func (s *Session) stopCurrentRunLocked() {
 			defer s.watchers.Done()
 			defer close(reaped)
 			proc.Stop()
+			r.dvRunStop()
 			if stopWork != nil {
 				<-proc.Done()
 			}
@@ -1307,6 +1309,7 @@ func (s *Session) reapUnpublishedLocked(r *run, proc Process) {
 		defer s.watchers.Done()
 		defer close(reaped)
 		proc.Stop()
+		r.dvRunStop()
 		<-proc.Done()
 		if r.releaseArchiveInput != nil {
 			r.releaseArchiveInput()

@@ -200,7 +200,7 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 		// of the source, including when the base upscales beyond the source.
 		d.Enhancement = core.VideoEnhancement{}
 		d.Kind = core.DecisionTranscode
-		d.VideoCopy = false
+		d.VideoCopy, d.ConvertDolbyVision = false, false
 		d.MaxHeight = h
 		d.BitrateKbps = total
 		// Keep the base's HEVC output when both endpoints support it.
@@ -361,8 +361,13 @@ func (s *Session) rungsLocked() []core.HLSRung {
 		if s.adaptiveHLS && r.decision.H264FrameRate > 0 {
 			frameRate = r.decision.H264FrameRate
 		}
+		supplemental := ""
+		if v := s.info.Video(); v != nil && r.decision.ConvertDolbyVision && v.DolbyVisionLevel > 0 {
+			supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+		}
 		out = append(out, core.HLSRung{
-			VideoCopy: r.decision.VideoCopy, VideoBitrate: video, PeakVideoBitrate: videoPeak, Codec: codec, DynamicRange: dr,
+			SupplementalCodecs: supplemental,
+			VideoCopy:          r.decision.VideoCopy, VideoBitrate: video, PeakVideoBitrate: videoPeak, Codec: codec, DynamicRange: dr,
 			ID: r.id, Bandwidth: peak * 1000, AverageBandwidth: r.avgKbps * 1000,
 			Width: r.width, Height: r.height, Codecs: r.codecs, OutputCodecs: s.outputCodecs[t], OutputAudioChannels: s.outputAudioChannels[t], FrameRate: frameRate,
 		})
@@ -583,7 +588,7 @@ func adaptiveHEVCLevel(r rung, fps float64) int {
 // diagnostic evidence and cannot rewrite an already published master.
 func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, encoder string) {
 	if r.decision.VideoCopy {
-		if v.CodecString != "" && !r.decision.StripDolbyVision {
+		if v.CodecString != "" && !r.decision.StripDolbyVision && !r.decision.ConvertDolbyVision {
 			setRungVideoCodec(r, v.CodecString)
 		}
 		return

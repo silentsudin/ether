@@ -36,7 +36,7 @@ RUN apt-get update \
 
 COPY ether /usr/lib/ether/ether
 COPY --from=bdj /bundle/ /usr/lib/ether/bdj/
-COPY dist/ffmpeg/linux-arm64/ffmpeg dist/ffmpeg/linux-arm64/ffprobe /usr/lib/ether/
+COPY dist/ffmpeg/linux-arm64/ffmpeg dist/ffmpeg/linux-arm64/ffprobe dist/ffmpeg/linux-arm64/dovi_tool /usr/lib/ether/
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/ether/
 COPY packaging/docker/entrypoint.sh /usr/lib/ether/entrypoint
 

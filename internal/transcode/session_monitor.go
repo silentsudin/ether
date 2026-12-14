@@ -122,6 +122,7 @@ func looksLikeCorruptInput(stderr string, err error) bool {
 // watch polls a run's output for finished segments until ffmpeg exits.
 func (s *Session) watch(r *run) {
 	defer func() {
+		r.dvRunStop()
 		s.mu.Lock()
 		unusedStop := r.stopWork
 		r.stopWork = nil
@@ -362,6 +363,42 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		if size == 0 {
 			s.failRunOutputLocked(r, fmt.Errorf("transcode: segment %d is empty", n))
 			break
+		}
+		if r.spec.Decision.VideoCopy && r.spec.Decision.ConvertDolbyVision {
+			var convertErr error
+			if !s.withPollDiskLocked(r, func() {
+				convertErr = s.convertDVSegment(r, path)
+				if convertErr == nil {
+					if st, err := os.Stat(path); err == nil {
+						size = st.Size()
+					}
+				}
+			}) {
+				return
+			}
+			if convertErr != nil {
+				s.failRunOutputLocked(r, convertErr)
+				break
+			}
+		}
+		if dvActive(r.spec.Decision) {
+			var convertErr error
+			if !s.withPollDiskLocked(r, func() {
+				ctx, cancel := s.dvStopContext()
+				convertErr = s.convertDVEncodedSegment(r, path, ctx)
+				cancel()
+				if convertErr == nil {
+					if st, err := os.Stat(path); err == nil {
+						size = st.Size()
+					}
+				}
+			}) {
+				return
+			}
+			if convertErr != nil {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: Dolby Vision segment %d: %w", n, convertErr))
+				break
+			}
 		}
 		if s.liveInput && s.total == 0 && !s.isDASH() {
 			d := time.Duration(0)
@@ -1412,7 +1449,7 @@ func (s *Session) recoverHeaderLocked(r *run) bool {
 	}
 	d := s.decision
 	d.Kind, d.VideoCopy, d.VideoCodec = core.DecisionTranscode, false, v.Codec
-	d.StripDolbyVision = false
+	d.StripDolbyVision, d.ConvertDolbyVision = false, false
 	if d.BitrateKbps <= 0 {
 		d.BitrateKbps = bitrateCeiling(v.Height, v.Codec)
 	}

@@ -69,6 +69,7 @@ for tool in ffmpeg ffprobe; do
     "dist/ffmpeg/darwin-amd64/$tool" "dist/ffmpeg/darwin-arm64/$tool"
   chmod +x "$RES/$tool"
 done
+install -m 755 dist/ffmpeg/darwin-arm64/dovi_tool "$RES/dovi_tool"
 
 echo "==> bundle metadata"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" \
@@ -79,7 +80,7 @@ cp LICENSE THIRD_PARTY_NOTICES.md "$RES/"
 chmod +x "$MACOS/ether-tray" "$RES/ether"
 rm -rf dist/tmp-mac
 
-python3 - "$MACOS/ether-tray" "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" <<'PY'
+python3 - "$MACOS/ether-tray" "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$RES/dovi_tool" <<'PY'
 import re, subprocess, sys
 for binary in sys.argv[1:]:
     commands = subprocess.check_output(["otool", "-l", binary], text=True)
@@ -96,7 +97,7 @@ if [ -n "${SIGN_IDENTITY:-}" ]; then
   echo "==> codesigning ($SIGN_IDENTITY)"
   # Sign nested binaries first, then the bundle. Hardened runtime +
   # timestamp are required for notarisation.
-  for bin in "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$MACOS/ether-tray"; do
+  for bin in "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$RES/dovi_tool" "$MACOS/ether-tray"; do
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$bin"
   done
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
@@ -105,7 +106,7 @@ else
   # lipo invalidates input signatures. Apple Silicon needs a valid ad-hoc
   # signature even when no Developer ID is available for distribution.
   echo "==> SIGN_IDENTITY unset: ad-hoc signing (not notarised)"
-  for bin in "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$MACOS/ether-tray"; do
+  for bin in "$RES/ether" "$RES/ffmpeg" "$RES/ffprobe" "$RES/dovi_tool" "$MACOS/ether-tray"; do
     codesign --force --sign - "$bin"
   done
   codesign --force --sign - "$APP"

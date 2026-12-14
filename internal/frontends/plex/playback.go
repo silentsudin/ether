@@ -1858,7 +1858,7 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 	// change, and answering direct play makes it keep ranging the original
 	// part instead of calling start (#420).
 	belowSource := !dec.VideoCopy && qualityBelowSource(p.caps, ps.Info)
-	mdeDirect := p.mde && p.opts.DirectPlay && !belowSource && !dec.StripDolbyVision && !dec.BurnSubtitles && (!pm4k || dec.Kind == frontend.DecisionDirectPlay) && len(p.opts.AudioFilters) == 0 && !ownerConverts &&
+	mdeDirect := p.mde && p.opts.DirectPlay && !belowSource && !dec.StripDolbyVision && !dec.ConvertDolbyVision && !dec.BurnSubtitles && (!pm4k || dec.Kind == frontend.DecisionDirectPlay) && len(p.opts.AudioFilters) == 0 && !ownerConverts &&
 		!(onDemandSession(ps) && (mustConvert || (p.opts.DirectStream && dec.Kind != frontend.DecisionDirectPlay)))
 	shown := dec
 	if mdeDirect {
@@ -2244,6 +2244,10 @@ func applyStreamDecision(st model.Stream, src frontend.StreamInfo, dec frontend.
 	switch st.StreamType {
 	case 1:
 		st.Decision = "copy"
+		if dec.VideoCopy && dec.ConvertDolbyVision {
+			st.DOVIPresent, st.DOVIProfile, st.DOVIVersion = model.Ptr(true), 8, "1.0"
+			st.DOVIBLCompatID, st.DOVIBLPresent, st.DOVIELPresent, st.DOVIRPUPresent = model.Ptr(1), model.Ptr(true), model.Ptr(false), model.Ptr(true)
+		}
 		if dec.StripDolbyVision {
 			st.DOVIPresent, st.DOVIProfile, st.DOVILevel, st.DOVIVersion = nil, 0, 0, ""
 			st.DOVIBLCompatID, st.DOVIBLPresent, st.DOVIELPresent, st.DOVIRPUPresent = nil, nil, nil, nil
@@ -2276,6 +2280,10 @@ func applyStreamDecision(st model.Stream, src frontend.StreamInfo, dec frontend.
 			}
 			if dec.ToneMap {
 				st.ColorTrc, st.ColorPrimaries, st.ColorSpace = "bt709", "", ""
+			}
+			if dec.ConvertDolbyVision && dec.VideoCodec == "hevc" {
+				st.DOVIPresent, st.DOVIProfile, st.DOVILevel, st.DOVIVersion = model.Ptr(true), 8, src.DolbyVisionLevel, "1.0"
+				st.DOVIBLCompatID, st.DOVIBLPresent, st.DOVIELPresent, st.DOVIRPUPresent = model.Ptr(1), model.Ptr(true), model.Ptr(false), model.Ptr(true)
 			}
 		}
 		st.Location = "segments-av"
@@ -2738,6 +2746,9 @@ func (s *Server) masterPlaylist(r *http.Request, entry *transcodeEntry, hs front
 				// line must follow the same rule (see hls_attributes.go).
 				if rg.Codecs != "" {
 					line += fmt.Sprintf(",CODECS=%q", rg.Codecs)
+				}
+				if rg.SupplementalCodecs != "" {
+					line += fmt.Sprintf(",VIDEO-RANGE=PQ,SUPPLEMENTAL-CODECS=%q", rg.SupplementalCodecs)
 				}
 				if rg.FrameRate > 0 {
 					line += fmt.Sprintf(",FRAME-RATE=%.3f", rg.FrameRate)

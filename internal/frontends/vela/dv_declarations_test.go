@@ -374,9 +374,9 @@ func TestVelaAndroidTVDeclaredDV7Original(t *testing.T) {
 	}
 }
 
-// Where the registry has profiles the declared list changes nothing: Apple's
-// real list on tvOS, iOS and iPadOS plans exactly as no list, the Profile 7
-// Matroska original among them, and a Shield keeps its registry profiles.
+// The declared list preserves the registry's original playback policy.
+// Apple devices still play the Profile 7 original and the Shield keeps its
+// registry profiles while exposing its 8.1 declaration for remux decisions.
 func TestVelaDeclaredDVProfilesKeepRegistry(t *testing.T) {
 	original := object{"version": 1, "range": true, "demuxContainers": []string{"mkv", "mp4"}, "videoDecoders": []string{"hevc"}, "audioDecoders": []string{"eac3"}}
 	hdr := []string{"hdr10", "hlg", "dv"}
@@ -396,7 +396,13 @@ func TestVelaDeclaredDVProfilesKeepRegistry(t *testing.T) {
 	}
 	h := newDVHarness()
 	shield := func(extra map[string]any) object { return velaClientOn("android", "SHIELD Android TV", hdr, extra) }
-	if with, without := h.playCaps(t, shield(map[string]any{"dolbyVisionProfiles": []string{"8.1"}})), h.playCaps(t, shield(nil)); !reflect.DeepEqual(with, without) || !reflect.DeepEqual(without.DVProfiles, []int{5, 8}) {
+	with := h.playCaps(t, shield(map[string]any{"dolbyVisionProfiles": []string{"8.1"}}))
+	without := h.playCaps(t, shield(nil))
+	if !with.DV81Declared || without.DV81Declared {
+		t.Errorf("shield conversion declaration with list = %v, without = %v", with.DV81Declared, without.DV81Declared)
+	}
+	with.DV81Declared = false
+	if !reflect.DeepEqual(with, without) || !reflect.DeepEqual(without.DVProfiles, []int{5, 8}) {
 		t.Errorf("shield profiles %v, want %v as without a list", with.DVProfiles, without.DVProfiles)
 	}
 }

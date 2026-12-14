@@ -89,6 +89,8 @@ archives:
         dst: .
       - src: dist/ffmpeg/{{ .Os }}-{{ .Arch }}/ffprobe*
         dst: .
+      - src: dist/ffmpeg/{{ .Os }}-{{ .Arch }}/dovi_tool*
+        dst: .
 
 checksum:
   name_template: checksums.txt
@@ -121,6 +123,8 @@ nfpms:
         dst: /usr/lib/ether/ffmpeg
       - src: dist/ffmpeg/linux-{{ .Arch }}/ffprobe
         dst: /usr/lib/ether/ffprobe
+      - src: dist/ffmpeg/linux-{{ .Arch }}/dovi_tool
+        dst: /usr/lib/ether/dovi_tool
       - src: LICENSE
         dst: /usr/share/doc/ether/LICENSE
       - src: THIRD_PARTY_NOTICES.md
@@ -154,6 +158,7 @@ dockers:
       - tools/bdj-sidecar
       - dist/ffmpeg/linux-amd64/ffmpeg
       - dist/ffmpeg/linux-amd64/ffprobe
+      - dist/ffmpeg/linux-amd64/dovi_tool
     build_flag_templates:
       - --platform=linux/amd64
       - --label=org.opencontainers.image.title=Ether
@@ -174,6 +179,7 @@ dockers:
       - tools/bdj-sidecar
       - dist/ffmpeg/linux-arm64/ffmpeg
       - dist/ffmpeg/linux-arm64/ffprobe
+      - dist/ffmpeg/linux-arm64/dovi_tool
     build_flag_templates:
       - --platform=linux/arm64
       - --label=org.opencontainers.image.title=Ether

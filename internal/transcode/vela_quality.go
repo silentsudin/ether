@@ -10,7 +10,13 @@ import (
 
 // QualitySupport is a snapshot of the local encoder and filter inventory.
 // Planning must never probe hardware or start a process.
-type QualitySupport struct{ HEVC, ToneMap, DolbyVision5 bool }
+type QualitySupport struct {
+	HEVC                  bool // hardware HEVC encoder selected for the explicit menu
+	SoftwareHEVC          bool // libx265 is available for a DV7->8.1 HDR encode
+	ToneMap               bool
+	DolbyVision5          bool
+	DolbyVisionConversion bool
+}
 
 func (m *Manager) QualitySupport() QualitySupport {
 	return qualitySupportFor(m.hardware())
@@ -21,7 +27,11 @@ func qualitySupportFor(st *hardwareState) QualitySupport {
 		return QualitySupport{}
 	}
 	_, hw := videoEncoder("hevc", st.hw, st.feat)
-	return QualitySupport{HEVC: hw, ToneMap: len(toneMapPaths(st.feat, st.hw)) > 0 || st.feat.vaapiToneMap != nil, DolbyVision5: st.feat.hasFilter("tonemapx")}
+	return QualitySupport{
+		HEVC: hw, SoftwareHEVC: st.feat.hasEncoder("libx265"),
+		ToneMap:      len(toneMapPaths(st.feat, st.hw)) > 0 || st.feat.vaapiToneMap != nil,
+		DolbyVision5: st.feat.hasFilter("tonemapx"), DolbyVisionConversion: st.doviTool != "",
+	}
 }
 
 // VelaQualityVariants is an explicit menu, independent of the throughput-drop
@@ -82,13 +92,27 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 			slices.Contains(caps.HDRFormats, sourceRange) && !caps.ExplicitNoHDR) {
 		codec = "hevc"
 	}
+	// Encoded Dolby Vision 8.1 is possible only where the HDR10 base is kept in
+	// HEVC fMP4. The explicit Vela quality menu drives forced transcodes, so
+	// the conversion has to be attached to each eligible rung, not only the
+	// session's base decision.
+	convertBase := support.DolbyVisionConversion && canConvertDV81Encoded(v, caps, core.DecideOptions{Protocol: core.ProtocolHLS, DirectPlay: false, DirectStream: true}) &&
+		(base.Container == "" || base.Container == ContainerFMP4)
+	// A CPU-only host normally offers H.264 SDR rungs. When the base decision
+	// is a DV7 conversion, libx265 can encode the HDR10 base for the converted
+	// rungs; only those rungs keep HEVC/HDR, the SDR fallback stays H.264.
+	if !adaptive && convertBase && support.SoftwareHEVC && codec != "hevc" && caps.SupportsVideo("hevc") &&
+		sourceRange != rangeSDR && sourceRange != rangeDV &&
+		slices.Contains(caps.HDRFormats, sourceRange) && !caps.ExplicitNoHDR {
+		codec = "hevc"
+	}
 	dr := rangeSDR
 	if adaptive {
 		_, _, codec, dr = qualityMetadata(info, rung{decision: base})
 		if codec != "h264" && codec != "hevc" {
 			return nil, nil
 		}
-		if codec == "hevc" && !support.HEVC {
+		if codec == "hevc" && !support.HEVC && !support.SoftwareHEVC {
 			return nil, []core.QualityLimitation{{Height: v.Height, Reason: "encoder_hevc_unavailable"}}
 		}
 		if dr == rangeDV || (codec != "hevc" && dr != rangeSDR) {
@@ -187,7 +211,10 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 			d.MaxHeight = h
 			d.H264Level, d.H264FrameRate = 0, 0
 			d.ToneMap = sourceRange != rangeSDR && dr == rangeSDR
-			d.StripDolbyVision = v.DolbyVision
+			convertVariant := convertBase && stepCodec == "hevc" && !d.ToneMap && dr != rangeSDR &&
+				(!adaptive || base.ConvertDolbyVision || !base.VideoCopy)
+			d.ConvertDolbyVision = convertVariant
+			d.StripDolbyVision = v.DolbyVision && !convertVariant
 			audio := decisionAudioKbps(info, d)
 			d.BitrateKbps = videoKbps + audio
 			peak := peakKbps(d.BitrateKbps)
@@ -205,13 +232,19 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 				limits = append(limits, core.QualityLimitation{Height: step.height, Reason: reason})
 				continue
 			}
-			id := fmt.Sprintf("%dp%dk-%s-%s", step.height, videoKbps, stepCodec, dr)
+			rungDR := dr
+			supplemental := ""
+			if convertVariant {
+				rungDR = rangeDV
+				supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+			}
+			id := fmt.Sprintf("%dp%dk-%s-%s", step.height, videoKbps, stepCodec, rungDR)
 			if slices.ContainsFunc(out, func(q core.QualityVariant) bool { return q.Rung.ID == id }) {
 				continue
 			}
 			d.Reason = "explicit Vela quality " + id
 			d.ReasonCode = ""
-			out = append(out, core.QualityVariant{StepHeight: step.height, Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: videoKbps * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: dr, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
+			out = append(out, core.QualityVariant{StepHeight: step.height, Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: videoKbps * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: rungDR, SupplementalCodecs: supplemental, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
 		}
 	}
 	if !adaptive && sourceRange != rangeSDR && !keepHDR {
@@ -266,6 +299,9 @@ func qualityMetadata(info core.MediaInfo, r rung) (video, peak int, codec, dr st
 			}
 		} else if codec == "hevc" && !r.decision.ToneMap {
 			dr = encodedRange(v)
+		}
+		if r.decision.ConvertDolbyVision {
+			dr = rangeDV
 		}
 	}
 	video = videoBitrate(info, r.decision) * 1000

@@ -1,7 +1,7 @@
 #!/bin/sh
-# fetch-ffmpeg.sh — download the pinned ffmpeg/ffprobe builds Ether bundles,
+# fetch-ffmpeg.sh — download the pinned ffmpeg/ffprobe and dovi_tool that Ether bundles,
 # verify them against packaging/ffmpeg.lock.json, and stage them at
-# dist/ffmpeg/<goos>-<goarch>/{ffmpeg,ffprobe} (+ any bundled shared libs).
+# dist/ffmpeg/<goos>-<goarch>/{ffmpeg,ffprobe,dovi_tool} (+ any bundled shared libs).
 #
 # internal/transcode finds ffmpeg next to the ether binary (then $PATH), so
 # packaging copies this directory's contents beside the binary:
@@ -23,7 +23,8 @@ set -eu
 
 # shellcheck disable=SC1007 # CDPATH= intentionally clears CDPATH for cd
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-LOCK=${FFMPEG_LOCK:-"$ROOT/packaging/ffmpeg.lock.json"}
+BUNDLED_LOCK="$ROOT/packaging/ffmpeg.lock.json"
+LOCK=${FFMPEG_LOCK:-"$BUNDLED_LOCK"}
 OUT=${FFMPEG_OUT:-"$ROOT/dist/ffmpeg"}
 
 # PY is a python that really runs. On Windows runners `python3` can be the
@@ -53,10 +54,11 @@ host_platform() {
   echo "$goos-$goarch"
 }
 
-# lock_field <platform> <url|sha256> — read from the lock JSON.
-lock_field() {
+# lock_field <platform> <field> [lock] — read from the lock JSON.
+lock_field() (
+  lock_file=${3:-"$LOCK"}
   if [ -n "$PY" ]; then
-    "$PY" - "$LOCK" "$1" "$2" <<'PY'
+    "$PY" - "$lock_file" "$1" "$2" <<'PY'
 import json, sys
 lock, plat, field = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(lock) as f:
@@ -67,12 +69,12 @@ except KeyError:
     sys.exit(1)
 PY
   elif command -v jq >/dev/null 2>&1; then
-    jq -er --arg p "$1" --arg f "$2" '.artifacts[$p][$f]' "$LOCK"
+    jq -er --arg p "$1" --arg f "$2" '.artifacts[$p][$f]' "$lock_file"
   else
-    echo "fetch-ffmpeg: need a working python3/python or jq to read $LOCK" >&2
+    echo "fetch-ffmpeg: need a working python3/python or jq to read $lock_file" >&2
     exit 1
   fi
-}
+)
 
 all_platforms() {
   if [ -n "$PY" ]; then
@@ -117,22 +119,11 @@ else:
   fi
 }
 
-fetch_one() {
-  plat=$1
-  url=$(lock_field "$plat" url) || { echo "fetch-ffmpeg: no lock entry for $plat" >&2; exit 1; }
-  want=$(lock_field "$plat" sha256)
-  dest="$OUT/$plat"
-  case "$plat" in
-    windows-*) ff=ffmpeg.exe; fp=ffprobe.exe ;;
-    *) ff=ffmpeg; fp=ffprobe ;;
-  esac
-  if [ -x "$dest/$ff" ] && [ -x "$dest/$fp" ] && [ -f "$dest/.sha256" ] && [ "$(cat "$dest/.sha256")" = "$want" ]; then
-    echo "fetch-ffmpeg: $plat already staged (lock match)"
-    return 0
-  fi
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT INT TERM
-  archive="$tmp/ffmpeg-archive"
+download_and_unpack() (
+  url=$1
+  want=$2
+  tmp=$3
+  archive="$tmp/archive"
   echo "fetch-ffmpeg: downloading $plat from $url"
   if ! curl -fL --retry 3 -o "$archive" "$url"; then
     api=$(github_api_asset "$url") || { echo "fetch-ffmpeg: download failed: $url" >&2; exit 1; }
@@ -147,7 +138,7 @@ fetch_one() {
     echo "Refusing to use it. If the pin moved, update packaging/ffmpeg.lock.json." >&2
     exit 1
   fi
-  mkdir -p "$tmp/unpacked" "$dest"
+  mkdir -p "$tmp/unpacked"
   case "$url" in
     *.tar.xz|*.txz) tar -xJf "$archive" -C "$tmp/unpacked" ;;
     *.tar.gz|*.tgz) tar -xzf "$archive" -C "$tmp/unpacked" ;;
@@ -163,6 +154,51 @@ fetch_one() {
       ;;
     *) echo "fetch-ffmpeg: unknown archive type: $url" >&2; exit 1 ;;
   esac
+)
+
+fetch_dovi() (
+  plat=$1
+  # Custom FFmpeg locks can keep their existing format. The bundle
+  # pins dovi_tool independently of the selected FFmpeg archives.
+  url=$(lock_field "$plat" dovi_url "$BUNDLED_LOCK") || return 0
+  want=$(lock_field "$plat" dovi_sha256 "$BUNDLED_LOCK")
+  dest="$OUT/$plat"
+  case "$plat" in
+    windows-*) tool=dovi_tool.exe ;;
+    *) tool=dovi_tool ;;
+  esac
+  if [ -x "$dest/$tool" ] && [ -f "$dest/.dovi-sha256" ] && [ "$(cat "$dest/.dovi-sha256")" = "$want" ]; then
+    return 0
+  fi
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+  download_and_unpack "$url" "$want" "$tmp"
+  binary=$(find "$tmp/unpacked" -maxdepth 3 -name "$tool" -type f | head -n 1)
+  if [ -z "$binary" ]; then
+    echo "fetch-ffmpeg: $tool not found in $plat archive" >&2
+    exit 1
+  fi
+  install -m 755 "$binary" "$dest/$tool"
+  echo "$want" > "$dest/.dovi-sha256"
+)
+
+fetch_one() {
+  plat=$1
+  url=$(lock_field "$plat" url) || { echo "fetch-ffmpeg: no lock entry for $plat" >&2; exit 1; }
+  want=$(lock_field "$plat" sha256)
+  dest="$OUT/$plat"
+  case "$plat" in
+    windows-*) ff=ffmpeg.exe; fp=ffprobe.exe ;;
+    *) ff=ffmpeg; fp=ffprobe ;;
+  esac
+  if [ -x "$dest/$ff" ] && [ -x "$dest/$fp" ] && [ -f "$dest/.sha256" ] && [ "$(cat "$dest/.sha256")" = "$want" ]; then
+    echo "fetch-ffmpeg: $plat already staged (lock match)"
+    return 0
+  fi
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+  download_and_unpack "$url" "$want" "$tmp"
+  mkdir -p "$dest"
   # Find the binaries (top level in jellyfin-ffmpeg portable builds, but be
   # tolerant of a wrapping directory). Copy siblings too: the linux portable
   # build ships shared libs the binaries need.
@@ -191,5 +227,6 @@ fi
 
 for plat in "$@"; do
   fetch_one "$plat"
+  fetch_dovi "$plat"
 done
 echo "fetch-ffmpeg: done"

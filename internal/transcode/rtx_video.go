@@ -256,7 +256,7 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 	nd := Decide(info, caps, forced, policy)
 	nd.VideoCodec = "h264"
 	nd.ToneMap = false
-	nd.StripDolbyVision = false
+	nd.StripDolbyVision, nd.ConvertDolbyVision = false, false
 	nd.Container = HLSContainer(caps, "h264", nd.AudioCodec)
 	if nd.Container == ContainerMatroska {
 		return reject("ineligible", "RTX Video does not support segmented Matroska")

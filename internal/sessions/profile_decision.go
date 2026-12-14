@@ -380,6 +380,10 @@ func plainVideoRangeType(stream *core.StreamInfo) (string, bool) {
 // stays unknown on the output and a playable title is refused.
 func stampEncodedVideoRange(s *core.StreamInfo, d core.Decision) {
 	if d.VideoCopy {
+		if d.ConvertDolbyVision {
+			*s = transcode.OutputDV81(s)
+			return
+		}
 		if !d.StripDolbyVision {
 			return
 		}
@@ -418,6 +422,11 @@ func stampEncodedVideoRange(s *core.StreamInfo, d core.Decision) {
 			s.Profile = "Main 10"
 			s.PixelFormat = "p010le"
 		}
+		if d.ConvertDolbyVision && strings.EqualFold(d.VideoCodec, "hevc") && s.DolbyVisionLevel > 0 {
+			*s = transcode.OutputDV81(s)
+			s.DolbyVisionVersion = "1.0"
+			s.HDR10Plus = &no
+		}
 		return
 	}
 	s.BitDepth = 8
@@ -453,11 +462,18 @@ func applyProfileRangeCaps(caps core.ClientCaps) core.ClientCaps {
 	hasRangeCond := false
 	for _, codec := range caps.Profiles.Codecs {
 		videoCodec := codec.MediaType == "" || strings.EqualFold(codec.MediaType, "video")
+		hevcFMP4 := videoCodec && profileContains(codec.Codecs, "hevc") && profileContains(codec.Containers, transcode.ContainerFMP4)
 		for _, cond := range codec.Conditions {
 			if videoCodec && strings.EqualFold(cond.Property, "VideoRangeType") {
 				hasRangeCond = true
 			}
 			listed = noteProfileRange(&caps, cond) || listed
+			if hevcFMP4 && caps.Protocol != "vela" && !caps.ExplicitNoHDR && strings.EqualFold(cond.Property, "VideoRangeType") &&
+				(strings.EqualFold(cond.Operator, "Equals") || strings.EqualFold(cond.Operator, "EqualsAny") ||
+					strings.EqualFold(cond.Operator, "NotEquals") && strings.Contains(cond.Value, "|")) &&
+				(profileEqualsAny("DOVIWithHDR10", cond.Value) || profileEqualsAny("DOVIWithHDR10Plus", cond.Value)) {
+				caps.DV81Declared = true
+			}
 		}
 		if videoCodec && !hasRangeCond {
 			for _, cond := range codec.ApplyConditions {
@@ -1104,7 +1120,7 @@ func profileDeliveryAllowed(p *core.ClientCapabilityProfiles, d core.Decision, i
 				s.BitrateKbps = videoKbps
 				s.ReferenceFrames = nil
 				stampEncodedVideoRange(s, d)
-			} else if d.StripDolbyVision {
+			} else if d.StripDolbyVision || d.ConvertDolbyVision {
 				stampEncodedVideoRange(s, d)
 			}
 			if d.Container == transcode.ContainerFMP4 {
@@ -1306,9 +1322,13 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 		return directFileDecision(ps.Info, req.Intent.Options), nil
 	}
 	if !requiresRemux && req.Protocol == "vela" && req.Channel == "" && req.Intent.Options.DirectPlay && !selectedImageSubtitle(ps.Info, req.Intent.Options.SubtitleStream) && len(b.originalBudgetRejection(ps.Info, req)) == 0 && (req.Intent.OriginalPlayback.Supports(ps.Info, req.Intent.Options.AudioStream) || (b.AudioFallbackAvailable() && req.Intent.OriginalPlayback.SupportsAudio("aac") && (req.Intent.AllowTranscoding == nil || *req.Intent.AllowTranscoding) && req.Intent.OriginalPlayback.SupportsVideo(ps.Info))) {
-		d := directFileDecision(ps.Info, req.Intent.Options)
-		d.Reason = "original_runtime"
-		return d, nil
+		if v := ps.Info.Video(); v == nil || !v.DolbyVision || v.DolbyVisionProfile != 7 ||
+			!req.Caps.DV81Declared && !slices.Contains(req.Caps.DVProfileVariants, "8.1") ||
+			b.deps.Transcoder == nil || !b.deps.Transcoder.Decide(ps.Info, req.Caps, req.Intent.Options).ConvertDolbyVision {
+			d := directFileDecision(ps.Info, req.Intent.Options)
+			d.Reason = "original_runtime"
+			return d, nil
+		}
 	}
 
 	rejected := []frontend.RejectedPlaybackPath{{Path: "original", Reasons: b.originalRejection(ps.Info, req)}}
@@ -1360,7 +1380,7 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 	if err == nil && d.Reason == "remux for failover safety: health unverified" && b.deps.Logger != nil {
 		b.deps.Logger.Debug(d.Reason, "session", ps.ID)
 	}
-	if err == nil && d.Kind != core.DecisionDirectPlay && !d.AudioCopy && androidMediaBrowser(req.Caps) {
+	if err == nil && d.Kind != core.DecisionDirectPlay && !d.AudioCopy && !d.ConvertDolbyVision && androidMediaBrowser(req.Caps) {
 		for _, delivery := range []string{"hls", "http"} {
 			if fallback, ok := b.mediaBrowserFallback(ps, req.Caps, req.Intent.Options, req.Intent.AllowTranscoding, delivery); ok {
 				return fallback, nil
@@ -1460,6 +1480,9 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			}
 			opts := req.Intent.Options
 			opts.DirectPlay = false
+			if candidate.Delivery == "dash" {
+				opts.Protocol = core.ProtocolDASH
+			}
 			if progressive {
 				opts.Protocol = core.ProtocolHTTP
 				switch {
@@ -1507,7 +1530,8 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			// cap. This allows a lower resolution when the required H.264 level
 			// or dimensions cannot support the original size.
 			tryAttempt := func(attempt core.DecideOptions) (core.Decision, bool, bool) {
-				decision, err := Decide(b.deps.Playback, b.deps.Transcoder, DecisionRequest{Session: ps, Caps: caps, Options: attempt, PreferRemux: req.Intent.PreferRemux, PreserveSourceOnFailure: true, NoVideoTranscode: videoOff})
+				request := DecisionRequest{Session: ps, Caps: caps, Options: attempt, PreferRemux: req.Intent.PreferRemux, PreserveSourceOnFailure: true, NoVideoTranscode: videoOff}
+				decision, err := Decide(b.deps.Playback, b.deps.Transcoder, request)
 				if err == nil && !allowed(decision) {
 					if videoOff && decisionEncodesVideo(decision, ps.Info) {
 						reject(candidate.Delivery, reasonVideoTranscodingOff)
@@ -1517,6 +1541,13 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 				}
 				if err != nil || decision.Kind == core.DecisionDirectPlay || !allowed(decision) {
 					return decision, false, false
+				}
+				if decision.ConvertDolbyVision && !profileDeliveryAllowed(req.Caps.Profiles, decision, ps.Info, candidate.Delivery) {
+					attempt.DisableDolbyVisionConversion = true
+					decision, err = Decide(b.deps.Playback, b.deps.Transcoder, DecisionRequest{Session: ps, Caps: caps, Options: attempt, PreferRemux: req.Intent.PreferRemux, PreserveSourceOnFailure: true, NoVideoTranscode: videoOff})
+					if err != nil || decision.Kind == core.DecisionDirectPlay || !allowed(decision) {
+						return decision, false, false
+					}
 				}
 				decision, ok := constrainedH264(decision, ps.Info, caps, b.h264EncoderVerified())
 				if ok && profileDeliveryAllowed(req.Caps.Profiles, decision, ps.Info, candidate.Delivery) {

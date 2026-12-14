@@ -717,4 +717,5 @@ func (s *Session) failRunOutputLocked(r *run, err error) {
 	r.stderr.add(err.Error())
 	r.proc = failedProc{Process: r.proc, err: err}
 	r.proc.Stop()
+	r.dvRunStop()
 }

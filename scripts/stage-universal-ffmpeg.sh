@@ -37,4 +37,5 @@ for tool in ffmpeg ffprobe; do
     -output "$BASE/darwin-all/$tool"
   chmod +x "$BASE/darwin-all/$tool"
 done
-echo "stage-universal-ffmpeg: wrote $BASE/darwin-all/{ffmpeg,ffprobe}"
+install -m 755 "$BASE/darwin-arm64/dovi_tool" "$BASE/darwin-all/dovi_tool"
+echo "stage-universal-ffmpeg: wrote $BASE/darwin-all/{ffmpeg,ffprobe,dovi_tool}"

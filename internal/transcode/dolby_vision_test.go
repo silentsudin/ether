@@ -1,0 +1,341 @@
+package transcode
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+const timeSecond = time.Second
+
+func testHEVCEntry(w, h int) []byte {
+	hvcC := make([]byte, 23)
+	hvcC[0] = 1
+	hvcC[21] = 3 // 4-byte NAL length prefix
+	return mkBox("hvc1", [][]byte{
+		make([]byte, 6), u16(1), make([]byte, 16), u16(w), u16(h), make([]byte, 50),
+		mkBox("hvcC", hvcC),
+	}...)
+}
+
+func TestPatchDV81Init(t *testing.T) {
+	init := testInit("vide", 90000, 0, testHEVCEntry(3840, 2160))
+	cfg, updated, err := patchDV81Init(init, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.track != 1 || cfg.nalLength != 4 || cfg.timescale != 90000 {
+		t.Fatalf("config = %+v", cfg)
+	}
+	if !bytes.Contains(updated, []byte("dvvC")) {
+		t.Fatal("patched init has no dvvC")
+	}
+	if !bytes.Contains(updated, []byte("dby1")) {
+		t.Fatal("patched init has no dby1 compatible brand")
+	}
+	idx := bytes.Index(updated, []byte("dvvC"))
+	if idx < 4 {
+		t.Fatalf("dvvC position %d", idx)
+	}
+	p := updated[idx+4 : idx+4+24]
+	// DOVIDecoderConfigurationRecord: version 1.0, profile 8, level 6,
+	// rpu present, EL absent, BL present, HDR10 compatibility id 1.
+	if p[0] != 1 || p[1] != 0 || p[2] != 8<<1|6>>5 || p[3] != 6<<3|5 || p[4] != 1<<4 {
+		t.Fatalf("dvvC record = %x", p[:5])
+	}
+	got, err := dvInitFromInit(updated)
+	if err != nil || got.track != 1 || got.timescale != 90000 {
+		t.Fatalf("dvInitFromInit = %+v, %v", got, err)
+	}
+
+	// Replacing an existing profile 7 dvcC as well as an existing dvvC.
+	for _, typ := range []string{"dvcC", "dvvC"} {
+		old := make([]byte, 24)
+		old[2], old[3], old[4] = 7<<1, 6<<3|5, 6<<4
+		entry := mkBox("hvc1", [][]byte{
+			make([]byte, 6), u16(1), make([]byte, 16), u16(3840), u16(2160), make([]byte, 50),
+			mkBox("hvcC", func() []byte { h := make([]byte, 23); h[0] = 1; h[21] = 3; return h }()),
+			mkBox(typ, old),
+		}...)
+		in := testInit("vide", 90000, 0, entry)
+		_, out, err := patchDV81Init(in, 6)
+		if err != nil {
+			t.Fatalf("%s: %v", typ, err)
+		}
+		if bytes.Count(out, []byte("dvcC")) != 0 || bytes.Count(out, []byte("dvvC")) != 1 {
+			t.Fatalf("%s was not replaced by a single dvvC", typ)
+		}
+	}
+
+	// An enhancement-layer configuration and older DV boxes are dropped from
+	// the rebuilt sample entry, leaving the base-layer children plus dvvC.
+	e := mkBox("hvc1", [][]byte{
+		make([]byte, 6), u16(1), make([]byte, 16), u16(3840), u16(2160), make([]byte, 50),
+		mkBox("hvcC", func() []byte { h := make([]byte, 23); h[0] = 1; h[21] = 3; return h }()),
+		mkBox("hvcE", make([]byte, 8)),
+		mkBox("dvwC", make([]byte, 24)),
+	}...)
+	in := testInit("vide", 90000, 0, e)
+	_, out, err := patchDV81Init(in, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte("hvcE")) || bytes.Contains(out, []byte("dvwC")) || bytes.Count(out, []byte("dvvC")) != 1 {
+		t.Fatalf("sample entry rebuild left EL/old DV boxes: %x", out)
+	}
+
+	for _, level := range []int{0, 64} {
+		if _, _, err := patchDV81Init(init, level); err == nil {
+			t.Fatalf("level %d accepted", level)
+		}
+	}
+	if _, _, err := patchDV81Init(testVideoInit(1920, 1080), 6); err == nil {
+		t.Fatal("avc1 init accepted for DV conversion")
+	}
+}
+
+func TestEnsureDV81InitIsIdempotentAndRechecks(t *testing.T) {
+	dir := t.TempDir()
+	initPath := filepath.Join(dir, "init-1.mp4")
+	init := testInit("vide", 90000, 0, testHEVCEntry(3840, 2160))
+	if err := os.WriteFile(initPath, init, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{}
+	info := core.MediaInfo{Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 7, DolbyVisionLevel: 6}}}
+	r := &run{spec: runSpec{Dir: dir, InitName: "init-1.mp4", Info: info}}
+	cfg, err := s.ensureDV81Init(r)
+	if err != nil || cfg.track != 1 {
+		t.Fatalf("first ensure = %+v, %v", cfg, err)
+	}
+	first, _ := os.ReadFile(initPath)
+	// A second call notices the existing dvvC and does not rewrite the file.
+	if err := os.WriteFile(initPath, first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ensureDV81Init(r); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := os.ReadFile(initPath)
+	if !bytes.Equal(first, second) {
+		t.Fatal("idempotent ensure rewrote the init")
+	}
+	// A chunked re-initialization can overwrite the run init; ensure repairs it.
+	if err := os.WriteFile(initPath, init, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ensureDV81Init(r); err != nil {
+		t.Fatal(err)
+	}
+	repaired, _ := os.ReadFile(initPath)
+	if !bytes.Contains(repaired, []byte("dvvC")) {
+		t.Fatal("reinitialized init was not patched")
+	}
+}
+
+type fakeDOVIRunner struct {
+	calls   []string
+	mode    []byte
+	l5      string
+	export  bool
+	editor  bool
+	failRun error
+}
+
+func (f *fakeDOVIRunner) Start(Command) (Process, error) { return nil, errors.New("not used") }
+
+func (f *fakeDOVIRunner) Run(_ context.Context, cmd Command) error {
+	if f.failRun != nil {
+		return f.failRun
+	}
+	f.calls = append(f.calls, strings.Join(cmd.Args, " "))
+	arg := func(flag string) string {
+		for i := 0; i+1 < len(cmd.Args); i++ {
+			if cmd.Args[i] == flag {
+				return cmd.Args[i+1]
+			}
+		}
+		return ""
+	}
+	switch {
+	case len(cmd.Args) > 0 && cmd.Args[0] == "export":
+		f.export = true
+		out := strings.TrimPrefix(arg("-d"), "level5=")
+		return os.WriteFile(out, []byte(f.l5), 0600)
+	case len(cmd.Args) > 0 && cmd.Args[0] == "editor":
+		f.editor = true
+		f.mode, _ = os.ReadFile(arg("-j"))
+		in, err := os.ReadFile(arg("-i"))
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(arg("-o"), in, 0600)
+	}
+	return errors.New("unexpected command")
+}
+
+func TestConvertRPUsScaledRewritesL5(t *testing.T) {
+	dir := t.TempDir()
+	var input bytes.Buffer
+	for _, unit := range [][]byte{{0x19, 0x01, 0x02}, {0x19, 0x03, 0x04}} {
+		input.Write(rpuStart)
+		input.Write(unit)
+	}
+	f := &fakeDOVIRunner{l5: `{"mode":0,"remove_cmv4":false,"remove_mapping":false,"active_area":{"crop":true,"presets":[{"id":0,"left":0,"right":0,"top":276,"bottom":276}],"edits":{"0-1":0}}}`}
+	got, err := convertRPUsScaled(context.Background(), f, "dovi_tool", dir, input.Bytes(), 2, 1920, 1080, 0.5, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.export || !f.editor {
+		t.Fatalf("calls = %v", f.calls)
+	}
+	if len(got) != 2 || !bytes.Equal(got[0][:2], []byte{0x7c, 0x01}) || !bytes.Equal(got[0][2:], []byte{0x19, 0x01, 0x02}) {
+		t.Fatalf("converted = %x", got)
+	}
+	var cfg struct {
+		Mode       int `json:"mode"`
+		ActiveArea struct {
+			Crop    bool `json:"crop"`
+			Presets []struct {
+				Left, Right, Top, Bottom int
+			} `json:"presets"`
+		} `json:"active_area"`
+	}
+	if err := json.Unmarshal(f.mode, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mode != 2 || cfg.ActiveArea.Crop || len(cfg.ActiveArea.Presets) != 1 {
+		t.Fatalf("editor config = %s", f.mode)
+	}
+	p := cfg.ActiveArea.Presets[0]
+	if p.Top != 138 || p.Bottom != 138 || p.Left != 0 || p.Right != 0 {
+		t.Fatalf("scaled active area = %+v", p)
+	}
+
+	// Unscaled conversion uses the plain mode-2 path without an L5 export.
+	f2 := &fakeDOVIRunner{}
+	if _, err := convertRPUsScaled(context.Background(), f2, "dovi_tool", dir, input.Bytes(), 2, 3840, 2160, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if f2.export || !f2.editor {
+		t.Fatalf("unscaled calls = %v", f2.calls)
+	}
+	var plain struct {
+		Mode int `json:"mode"`
+	}
+	if err := json.Unmarshal(f2.mode, &plain); err != nil || plain.Mode != 2 {
+		t.Fatalf("plain config = %s, %v", f2.mode, err)
+	}
+}
+
+func syntheticDVVFragment(t *testing.T, sample []byte, tfdt uint64, cto uint32) []byte {
+	t.Helper()
+	trunPayload := bytes.Join([][]byte{
+		u32(1),    // sample_count
+		u32(0),    // data_offset, patched below
+		u32(3000), // duration in 90 kHz ticks
+		u32(uint32(len(sample))),
+		u32(cto),
+	}, nil)
+	tfhd := mkFullBox("tfhd", 0, 0x020000, u32(1))
+	tfdtBox := mkFullBox("tfdt", 1, 0, u64(tfdt))
+	moof := func(offset uint32) []byte {
+		p := append([]byte{}, trunPayload...)
+		binary.BigEndian.PutUint32(p[4:8], offset)
+		return mkBox("moof", mkFullBox("mfhd", 0, 0, u32(0)), mkBox("traf", tfhd, tfdtBox, mkFullBox("trun", 0, 0x000b01, p)))
+	}
+	m := moof(0)
+	m = moof(uint32(len(m) + 8))
+	return append(m, mkBox("mdat", sample)...)
+}
+
+func TestConvertDVEncodedSegmentInjectsRPU(t *testing.T) {
+	dir := t.TempDir()
+	init := testInit("vide", 90000, 0, testHEVCEntry(3840, 2160))
+	initPath := filepath.Join(dir, "init-1.mp4")
+	if err := os.WriteFile(initPath, init, 0600); err != nil {
+		t.Fatal(err)
+	}
+	nal := []byte{0x26, 0x01, 0xaa} // IDR_W_RADL, no RPU yet
+	sample := append(u32(uint32(len(nal))), nal...)
+	seg := syntheticDVVFragment(t, sample, 90000, 0) // PTS 1.0s
+	segPath := filepath.Join(dir, "seg.m4s")
+	if err := os.WriteFile(segPath, seg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := core.MediaInfo{Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 7, DolbyVisionLevel: 6}}}
+	r := &run{
+		spec: runSpec{Dir: dir, InitName: "init-1.mp4", Info: info, Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", Container: ContainerFMP4, ConvertDolbyVision: true}},
+		dv:   &dvRun{changed: make(chan struct{}), rpus: []dvRPUEntry{{pts: 1_000_000_000, nal: []byte{0x7c, 0x01, 0x19, 0x77, 0x88}}}, lastPTS: 1_000_000_000, consumed: 1_000_000_000},
+	}
+	s := &Session{}
+	if err := s.convertDVEncodedSegment(r, segPath, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Init now declares DV8.1.
+	patched, _ := os.ReadFile(initPath)
+	if !bytes.Contains(patched, []byte("dvvC")) {
+		t.Fatal("init not patched")
+	}
+	// Fragment carries both the original VCL and the injected RPU.
+	out, _ := os.ReadFile(segPath)
+	wantRPU := []byte{0x7c, 0x01, 0x19, 0x77, 0x88}
+	idx := bytes.Index(out, wantRPU)
+	if idx < 0 {
+		t.Fatalf("injected RPU not found in %x", out)
+	}
+	// RPU NAL is last in the sample: after the original VCL, immediately
+	// before the end of mdat.
+	if idx+len(wantRPU) != len(out) {
+		t.Fatalf("RPU NAL is not the last sample unit (offset %d of %d)", idx, len(out))
+	}
+	// The rewritten sample's length prefix includes the RPU NAL.
+	rpuLen := len(wantRPU)
+	vclLen := len(nal)
+	if !bytes.Contains(out, append(append(u32(uint32(vclLen)), nal...), append(u32(uint32(rpuLen)), wantRPU...)...)) {
+		t.Fatalf("rewritten sample lacks VCL+RPU length prefixes: %x", out)
+	}
+}
+
+func TestDVSidecarArgs(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 7, DolbyVisionLevel: 6}}}
+	spec := runSpec{
+		Input: "http://127.0.0.1/src/file.mkv", Info: info, Protocol: core.ProtocolHLS,
+		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", Container: ContainerFMP4, ConvertDolbyVision: true, AudioCopy: true, AudioStream: 1},
+		Start:    3 * timeSecond, Dir: t.TempDir(),
+	}
+	spec.Info.Duration = 10 * timeSecond
+	args, err := dvSidecarArgs(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"-c:v copy", "-tag:v hvc1", "-use_editlist 0", "-frag_duration 2000000", "-ss 3", "-start_at_zero -copyts", "pipe:1"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("sidecar args lack %q: %s", want, joined)
+		}
+	}
+	for _, mod := range []func(*runSpec){
+		func(s *runSpec) { s.Decision.VideoCopy = true },
+		func(s *runSpec) { s.LiveInput = true },
+		func(s *runSpec) { s.ArchiveInput = true },
+		func(s *runSpec) { s.RampClock = true },
+		func(s *runSpec) { s.Decision.VideoCodec = "h264" },
+		func(s *runSpec) { s.Decision.Container = ContainerMatroska },
+	} {
+		c := spec
+		mod(&c)
+		if _, err := dvSidecarArgs(c); err == nil {
+			t.Errorf("sidecar args accepted %+v", c)
+		}
+	}
+}

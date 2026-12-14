@@ -95,7 +95,7 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 	if !d.AudioCopy && d.AudioCodec == "" {
 		d.AudioCodec = "aac"
 	}
-	if d.VideoCopy && d.ToneMap {
+	if (d.VideoCopy && d.ToneMap) || (d.ConvertDolbyVision && st.doviTool == "") {
 		return false
 	}
 	decisions := []core.Decision{d}

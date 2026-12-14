@@ -776,11 +776,14 @@ func (m *Manager) policyFor(st *hardwareState) Policy {
 		}
 	}
 	// libx265 is too slow for real-time 4K/1080p transcodes on most CPUs,
-	// so only a hardware HEVC encoder makes HEVC (and kept HDR) a target.
+	// so only a hardware HEVC encoder makes HEVC (and kept HDR) a general
+	// target. HEVCSoftware is reported separately for the DV7->8.1 path.
 	return Policy{
-		RemoteMaxBitrateKbps: remote,
-		HEVCEncoder:          hevcHW,
-		HEVCHardware:         hevcHW,
+		RemoteMaxBitrateKbps:  remote,
+		HEVCEncoder:           hevcHW,
+		HEVCHardware:          hevcHW,
+		HEVCSoftware:          st != nil && st.feat.hasEncoder("libx265"),
+		DolbyVisionConversion: st != nil && st.doviTool != "",
 	}
 }
 
@@ -1063,6 +1066,9 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		d.AudioCodec = a.Codec
 	}
 	if proto == core.ProtocolHTTP {
+		if d.ConvertDolbyVision {
+			d.StripDolbyVision, d.ConvertDolbyVision = d.VideoCopy, false
+		}
 		if v != nil {
 			d.Container = httpVideoContainer(d.Container)
 		} else if c := normalizeHTTPAudioContainer(d.Container); c != "" {
@@ -1087,6 +1093,16 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		d.Container = segmentContainer(d.VideoCodec, d.AudioCodec)
 	}
 	d = segmentableAudio(req.Info, d)
+	// The conversion contract is only carryable by an fMP4 HLS stream whose
+	// video is HEVC and whose RPUs the sidecar can supply from a plain VOD
+	// source. Any other shape degrades to the HDR10 base instead of
+	// advertising Dolby Vision it cannot deliver.
+	convertOK := d.VideoCopy || (d.Kind == core.DecisionTranscode && d.VideoCodec == "hevc" && !d.ToneMap)
+	if d.ConvertDolbyVision && (!convertOK || proto != core.ProtocolHLS || d.Container != ContainerFMP4 || hw.doviTool == "" ||
+		req.LiveInput || req.ArchiveInput || req.MeasuredArchive || req.Ramp.Version != 0) {
+		d.StripDolbyVision = d.VideoCopy
+		d.ConvertDolbyVision = false
+	}
 	m.mu.Lock()
 	videoOff = videoOffForRequest(m.cfg, req) || stereoVideo(req.Info)
 	rtxConfig, _ := normalizedRTX(m.cfg.RTXVideo)
@@ -1103,6 +1119,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if videoOff {
 		// Video transcoding is off for movies and shows: never start encoded
 		// fast-start ramps, governor clamps or lower-bitrate encode rungs.
+		adapt.FastStart, adapt.Governor, adapt.Ladder, adapt.LadderUnderCopy = false, false, false, false
+	}
+	if d.ConvertDolbyVision {
+		// Keep the base rendition on one Dolby Vision configuration. An
+		// encoded opening, bitrate clamp or lower HDR10 rung would deliver
+		// a different stream under the same declared Dolby Vision variant.
 		adapt.FastStart, adapt.Governor, adapt.Ladder, adapt.LadderUnderCopy = false, false, false, false
 	}
 	if enhancementSelected(d) {
@@ -1164,6 +1186,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			replayProbe = replayOpeningProbe{}
 			healTimestamps = heal
 			d.Kind, d.VideoCopy, d.VideoCodec = core.DecisionTranscode, false, "h264"
+			d.ConvertDolbyVision = false
 			if heal {
 				d.Reason += "; sampled timestamp discontinuity; healing video clock"
 			} else {
@@ -1861,7 +1884,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		s.dash.pms = req.PMSDASH
 	}
 	s.Touch()
-	s.log.Info("transcode session starting", "protocol", proto, "kind", d.Kind, "container", d.Container,
+	s.log.Info("transcode session starting", "protocol", proto, "kind", d.Kind, "container", d.Container, "convertDolbyVision", d.ConvertDolbyVision,
 		"offset", offset, "segment", startSeg, "segments", s.total, "reason", d.Reason,
 		"damageProbe", damageProbeTime, "copyOriginProbe", copyOriginProbeTime, "packetSample", packetSampleTime,
 		"keyframeIndexWait", keyframeIndexWait, "preflightMs", (keyframeIndexWait + damageProbeTime + copyOriginProbeTime + packetSampleTime).Milliseconds(),

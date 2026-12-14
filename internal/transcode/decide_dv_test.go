@@ -1,0 +1,132 @@
+package transcode
+
+import (
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+func TestDecideDolbyVision81Conversion(t *testing.T) {
+	info := dv7QualityInfo(2160)
+	caps := velaDVCaps()
+	caps.Containers = []string{"mkv", "mp4"}
+	pol := Policy{HEVCEncoder: true, HEVCHardware: true, DolbyVisionConversion: true}
+	opts := allow()
+	opts.Protocol = core.ProtocolHLS
+
+	// Without dovi_tool the compatible base-layer original still direct plays.
+	if d := Decide(info, caps, opts, Policy{HEVCEncoder: true}); d.Kind != core.DecisionDirectPlay || d.ConvertDolbyVision {
+		t.Fatalf("no-tool direct plan = %+v", d)
+	}
+	// A declared 8.1 client and dovi_tool: the original steps aside for a
+	// remux whose RPUs are converted to 8.1 instead of stripping Dolby Vision.
+	d := Decide(info, caps, opts, pol)
+	if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.ConvertDolbyVision || d.StripDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("copy conversion plan = %+v", d)
+	}
+	if d.VideoCodec != "hevc" {
+		t.Fatalf("copy conversion codec = %q", d.VideoCodec)
+	}
+
+	// Forced transcode: HEVC HDR10 base retained and converted RPUs injected.
+	forced := opts
+	forced.DirectPlay, forced.DirectStream = false, false
+	d = Decide(info, caps, forced, pol)
+	if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("encode conversion plan = %+v", d)
+	}
+
+	// Retrying without conversion (profile delivery rejected 8.1) must keep
+	// the HDR10 HEVC base, not turn into HDR10-unaware SDR or DV.
+	noConvert := forced
+	noConvert.DisableDolbyVisionConversion = true
+	d = Decide(info, caps, noConvert, pol)
+	if d.Kind != core.DecisionTranscode || d.VideoCodec != "hevc" || d.ToneMap || d.ConvertDolbyVision || d.StripDolbyVision {
+		t.Fatalf("disabled conversion plan = %+v", d)
+	}
+
+	// No declared 8.1, explicit profile variants without 8.1, no DV, DASH,
+	// download or no HDR10 display all fall back to the HDR10 base encode.
+	for _, tc := range []struct {
+		name string
+		mod  func(*core.ClientCaps, *core.DecideOptions)
+	}{
+		{"no 8.1 declaration", func(c *core.ClientCaps, _ *core.DecideOptions) { c.DV81Declared = false }},
+		{"variants exclude 8.1", func(c *core.ClientCaps, _ *core.DecideOptions) { c.DVProfileVariants = []string{"7", "8.4"} }},
+		{"no Dolby Vision", func(c *core.ClientCaps, _ *core.DecideOptions) { c.DolbyVision = false }},
+		{"no HDR10", func(c *core.ClientCaps, _ *core.DecideOptions) { c.HDR10 = false; c.HDRFormats = []string{"dv"} }},
+		{"DASH", func(_ *core.ClientCaps, o *core.DecideOptions) { o.Protocol = core.ProtocolDASH }},
+		{"download", func(c *core.ClientCaps, _ *core.DecideOptions) { c.Download = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, o := caps, forced
+			tc.mod(&c, &o)
+			got := Decide(info, c, o, pol)
+			if got.ConvertDolbyVision {
+				t.Fatalf("%s still converted: %+v", tc.name, got)
+			}
+			if tc.name == "no HDR10" {
+				if !got.ToneMap {
+					t.Fatalf("no-HDR10 plan = %+v", got)
+				}
+			} else if got.VideoCopy || got.VideoCodec != "hevc" || got.ToneMap {
+				t.Fatalf("%s lost the HDR10 HEVC base: %+v", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestDecideDolbyVision81ConversionCPUOnly(t *testing.T) {
+	info := dv7QualityInfo(2160)
+	caps := velaDVCaps()
+	caps.Containers = []string{"mkv", "mp4"}
+	cpu := Policy{HEVCSoftware: true, DolbyVisionConversion: true}
+	opts := allow()
+	opts.Protocol = core.ProtocolHLS
+	forced := opts
+	forced.DirectPlay, forced.DirectStream = false, false
+
+	// Copy conversion rewrites RPUs in place and needs no HEVC encoder at all.
+	d := Decide(info, caps, opts, Policy{DolbyVisionConversion: true})
+	if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("CPU copy conversion plan = %+v", d)
+	}
+
+	// CPU-only forced transcode: libx265 keeps the HDR10 base and the sidecar
+	// injects converted 8.1 RPUs.
+	d = Decide(info, caps, forced, cpu)
+	if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("CPU encode conversion plan = %+v", d)
+	}
+
+	// Without libx265 the existing CPU policy (SDR H.264 tone-map) remains.
+	d = Decide(info, caps, forced, Policy{DolbyVisionConversion: true})
+	if d.Kind != core.DecisionTranscode || d.VideoCodec != "h264" || !d.ToneMap || d.ConvertDolbyVision {
+		t.Fatalf("CPU conversion without libx265 = %+v", d)
+	}
+
+	// Overturning 8.1 (delivery retry) falls back to SDR H.264 on CPU: HDR is
+	// only kept when the conversion is actually delivered.
+	noConvert := forced
+	noConvert.DisableDolbyVisionConversion = true
+	d = Decide(info, caps, noConvert, cpu)
+	if d.VideoCodec != "h264" || !d.ToneMap || d.ConvertDolbyVision {
+		t.Fatalf("CPU disabled conversion plan = %+v", d)
+	}
+
+	// Software HEVC does not become a general HDR target on CPU-only hosts:
+	// non-DV HDR10 sources and DV7 clients without an 8.1 declaration keep
+	// the existing SDR H.264 tone-map.
+	hdr := dv7QualityInfo(2160)
+	hv := &hdr.Streams[0]
+	hv.DolbyVision, hv.DolbyVisionProfile, hv.DolbyVisionCompatibilityID = false, 0, 0
+	hv.DolbyVisionConfigurationPresent, hv.DolbyVisionBLPresent, hv.DolbyVisionRPUPresent = nil, nil, nil
+	if d := Decide(hdr, caps, forced, cpu); d.VideoCodec != "h264" || !d.ToneMap || d.ConvertDolbyVision {
+		t.Fatalf("non-DV HDR CPU plan changed: %+v", d)
+	}
+	no81 := caps
+	no81.DV81Declared = false
+	if d := Decide(info, no81, forced, cpu); d.VideoCodec != "h264" || !d.ToneMap || d.ConvertDolbyVision {
+		t.Fatalf("DV7 without 8.1 CPU plan changed: %+v", d)
+	}
+}

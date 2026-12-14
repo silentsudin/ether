@@ -23,11 +23,19 @@ type Policy struct {
 	RemoteMaxBitrateKbps int
 	// HEVCEncoder is true when HEVC can be encoded in real time (Manager
 	// sets it only for hardware encoders). It is required to keep HDR in a
-	// transcode; without it HDR is tone-mapped to SDR H.264.
+	// general transcode; without it HDR is tone-mapped to SDR H.264, except
+	// for a DV7->8.1 conversion using HEVCSoftware.
 	HEVCEncoder bool
 	// HEVCHardware is true when HEVC encoding is hardware accelerated, which
 	// makes HEVC a good target for 4K transcodes.
 	HEVCHardware bool
+	// HEVCSoftware is true when libx265 is available. It does not make HEVC
+	// a general CPU transcode target, but it lets a Dolby Vision 7 to 8.1
+	// conversion keep its HDR10 base in HEVC when no hardware encoder exists.
+	HEVCSoftware bool
+	// DolbyVisionConversion is set when dovi_tool is available to rewrite
+	// profile 7 metadata as profile 8.1.
+	DolbyVisionConversion bool
 }
 
 // Dynamic range of a video stream.
@@ -842,9 +850,13 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	// resolution through a copy-only mux.
 	hdr10BaseWhy := hdr10BaseReason(v, caps, opts)
 	hdr10Base := hdr10BaseWhy != ""
+	convertDV := pol.DolbyVisionConversion && !opts.DisableDolbyVisionConversion && canConvertDV81(v, caps, opts)
 
-	// 1. Direct play.
-	if opts.DirectPlay && !(a != nil && opts.ForceAudioEncode) && !hdr10Base && containerOK && len(videoIssues) == 0 && len(audioIssues) == 0 && len(otherIssues) == 0 {
+	// 1. Direct play. Hold a compatible base-layer original in reserve while
+	// trying an 8.1 remux: a segmented decoder or transport limit can rule
+	// out the remux after the original has passed its own checks.
+	directOK := opts.DirectPlay && !(a != nil && opts.ForceAudioEncode) && !hdr10Base && containerOK && len(videoIssues) == 0 && len(audioIssues) == 0 && len(otherIssues) == 0
+	direct := func() core.Decision {
 		d.Kind = core.DecisionDirectPlay
 		d.VideoCopy, d.AudioCopy = !info.AudioOnly(), true
 		d.Container = info.Container
@@ -867,6 +879,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 		return d
 	}
+	if directOK && !convertDV {
+		return direct()
+	}
 
 	// File decoding support is not necessarily the segmented player's output
 	// contract. Apply an explicit output target only after direct play was
@@ -874,9 +889,15 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	if len(caps.TranscodeVideoCodecs) > 0 {
 		caps.VideoCodecs = caps.TranscodeVideoCodecs
 	}
-	if len(caps.TranscodeVideoCodecs) > 0 || (opts.DirectPlay && v != nil && v.DolbyVisionProfile == 7 && velaAndroidTVDeclaresDV7(caps)) {
-		videoIssues, _, _ = collectIssues(info, v, a, sub, issueContext{
-			caps: caps, heightCap: heightCap, bitrateCap: bitrateCap, burn: burn, audioFilters: d.AudioFilters,
+	if convertDV || len(caps.TranscodeVideoCodecs) > 0 || (opts.DirectPlay && v != nil && v.DolbyVisionProfile == 7 && velaAndroidTVDeclaresDV7(caps)) {
+		video, videoCaps := v, caps
+		if convertDV {
+			output := OutputDV81(v)
+			video = &output
+			videoCaps.DVProfiles = []int{8}
+		}
+		videoIssues, _, _ = collectIssues(info, video, a, sub, issueContext{
+			caps: videoCaps, heightCap: heightCap, bitrateCap: bitrateCap, burn: burn, audioFilters: d.AudioFilters,
 		}, false)
 	}
 	if len(caps.TranscodeAudioCodecs) > 0 {
@@ -996,7 +1017,7 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	}
 
 	var why []string
-	if hdr10Base {
+	if hdr10Base && !convertDV {
 		why = append(why, hdr10BaseWhy)
 	}
 	if !opts.DirectPlay {
@@ -1032,7 +1053,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		// layer (above). Once Ether copies the stream anyway, deliver a real
 		// base-only stream: keeping the configuration and RPUs makes some
 		// players pick a Dolby Vision decoder for an HDR10 fallback (#328).
-		d.StripDolbyVision = hdr10Base || (hasHDR10Base(v, caps) && (!supportsDVStream(caps, v, false) || (androidClient(caps) && v.DolbyVisionProfile == 7)))
+		d.Container = outputContainer(caps, opts, copyVideo, remuxAudio.codec)
+		d.ConvertDolbyVision = convertDV && d.Container == ContainerFMP4
+		d.StripDolbyVision = !d.ConvertDolbyVision && (hdr10Base || (hasHDR10Base(v, caps) && (!supportsDVStream(caps, v, false) || (androidClient(caps) && v.DolbyVisionProfile == 7))))
 		if d.StripDolbyVision && !hdr10Base {
 			why = append([]string{fmt.Sprintf("client lacks Dolby Vision profile %d: delivering its HDR10 base layer", v.DolbyVisionProfile)}, why...)
 		}
@@ -1041,13 +1064,14 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 			d.VideoCodec = v.Codec
 			d.MaxHeight = v.Height
 		}
-		d.Container = outputContainer(caps, opts, d.VideoCodec, remuxAudio.codec)
 		d.BitrateKbps = info.BitrateKbps
 		if !remuxAudio.copy && a != nil {
 			d.BitrateKbps = info.BitrateKbps - copiedAudioKbps(a) + remuxAudio.kbps
 		}
 		parts := []string{fmt.Sprintf("remux to HLS (%s)", d.Container)}
-		if v != nil && v.DolbyVision && !supportsDVStream(caps, v, false) {
+		if d.ConvertDolbyVision {
+			parts = append(parts, "Dolby Vision converted to profile 8.1")
+		} else if v != nil && v.DolbyVision && !supportsDVStream(caps, v, false) {
 			if base, ok := dvBaseLayer(v); ok {
 				parts = append(parts, "using compatible "+base+" base layer")
 			}
@@ -1065,6 +1089,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 		d.Reason = strings.Join(parts, "; ")
 		return d
+	}
+	if directOK {
+		return direct()
 	}
 	if !opts.DirectStream {
 		why = append(why, "direct stream not allowed by client")
@@ -1086,8 +1113,13 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 		srcRange = dynamicRange(v)
 	}
+	// A software (libx265) HEVC encode normally loses to SDR H.264 on CPU-only
+	// hosts. It is the only way to keep an HDR10 base layer for a declared
+	// Dolby Vision 7 to 8.1 conversion there, so enable HDR keeping for that
+	// specific path; other HDR sources retain the existing CPU policy.
+	dvEncode := pol.DolbyVisionConversion && !opts.DisableDolbyVisionConversion && canConvertDV81Encoded(v, caps, opts)
 	keepHDR := false
-	if v != nil && isHDR(v) && caps.HDR10 && pol.HEVCEncoder && (caps.SupportsVideo("hevc") || len(caps.VideoCodecs) == 0) {
+	if v != nil && isHDR(v) && caps.HDR10 && (pol.HEVCEncoder || (dvEncode && pol.HEVCSoftware)) && (caps.SupportsVideo("hevc") || len(caps.VideoCodecs) == 0) {
 		switch srcRange {
 		case rangeHDR10, rangeHLG:
 			keepHDR = true
@@ -1103,8 +1135,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		heightCap = minPositive(heightCap, opts.ToneMapMaxHeight)
 		bitrateCap = minPositive(bitrateCap, opts.ToneMapMaxBitrateKbps)
 	}
-	// A re-encode drops DV RPUs and enhancement layers: kept HDR is the base
-	// layer's HDR10/HLG.
+	// A re-encode normally drops DV RPUs and enhancement layers: kept HDR is
+	// the base layer's HDR10/HLG. A declared Dolby Vision 8.1 client gets
+	// converted profile 8.1 RPUs injected into the new HEVC frames instead.
 
 	codec := "h264"
 	supportsH264 := caps.SupportsVideo("h264") || len(caps.VideoCodecs) == 0
@@ -1165,6 +1198,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	d.MaxHeight = height
 	d.BitrateKbps = videoKbps + audioKbps
 	d.Container = outputContainer(caps, opts, codec, audio.codec)
+	if keepHDR && codec == "hevc" && d.Container == ContainerFMP4 && dvEncode {
+		d.ConvertDolbyVision = true
+	}
 	// An encode must burn the selected bitmap track if its output cannot
 	// carry it. Progressive and segmented Matroska both map embedded tracks.
 	if opts.Protocol == core.ProtocolDASH || d.Container != ContainerMatroska {
@@ -1183,6 +1219,9 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 		}
 	} else if keepHDR {
 		parts = append(parts, "keeping HDR")
+		if d.ConvertDolbyVision {
+			parts = append(parts, "Dolby Vision converted to profile 8.1")
+		}
 	}
 	if d.BurnSubtitles {
 		parts = append(parts, fmt.Sprintf("burning in %s subtitles", sub.Codec))

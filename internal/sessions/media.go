@@ -1517,7 +1517,10 @@ func writeRungVariant(body *strings.Builder, rung core.HLSRung, withRange bool) 
 	if rung.FrameRate > 0 {
 		fmt.Fprintf(body, ",FRAME-RATE=%.3f", rung.FrameRate)
 	}
-	if withRange {
+	if rung.SupplementalCodecs != "" && !strings.ContainsAny(rung.SupplementalCodecs, "\"\r\n") {
+		fmt.Fprintf(body, ",SUPPLEMENTAL-CODECS=%q", rung.SupplementalCodecs)
+	}
+	if withRange || rung.SupplementalCodecs != "" {
 		videoRange := "SDR"
 		switch rung.DynamicRange {
 		case "hdr10", "dv":

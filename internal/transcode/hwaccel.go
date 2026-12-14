@@ -46,6 +46,8 @@ type features struct {
 	scaleVTFormat bool
 	// vppQSVTonemap is true when -h filter=vpp_qsv advertises the tonemap option.
 	vppQSVTonemap bool
+	// x265DolbyVisionOption lets a base-layer encode disable automatic RPU coding.
+	x265DolbyVisionOption bool
 	// Jellyfin patches the segment muxer's origin and first-entry duration.
 	jellyfinSegmentClock bool
 	inputThreadQueue     bool
@@ -158,6 +160,11 @@ func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeHardware b
 		return f, fmt.Errorf("transcode: ffmpeg encoders: %w", err)
 	}
 	f.encoders = enc
+	if probeHardware && f.hasEncoder("libx265") {
+		if help, helpErr := run("-h", "encoder=libx265"); helpErr == nil {
+			f.x265DolbyVisionOption = filterHasOption(help, "-dolbyvision")
+		}
+	}
 	if probeHardware {
 		if hw, hwErr := probeList(run, "-hwaccels", parseHWAccels); hwErr != nil {
 			f.probeDetail = hwErr.Error()

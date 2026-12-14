@@ -23,7 +23,8 @@ type HLSRung struct {
 	Width            int
 	Height           int
 	// Codecs is the planned RFC 6381 string; it may contain estimates.
-	Codecs string
+	Codecs             string
+	SupplementalCodecs string
 	// OutputCodecs is read from an actually produced init segment; empty until known.
 	OutputCodecs        string
 	OutputAudioChannels int

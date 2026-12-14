@@ -97,6 +97,10 @@ func contractOf(info core.MediaInfo, d core.Decision) (*videoContract, bool) {
 	if v == nil || v.Width <= 0 || v.Height <= 0 {
 		return nil, false
 	}
+	if d.ConvertDolbyVision {
+		output := OutputDV81(v)
+		v = &output
+	}
 	src := pictureOf(v)
 	if d.VideoCopy {
 		depth := v.BitDepth
@@ -320,6 +324,7 @@ func adaptToContract(old core.Decision, oldInfo, newInfo core.MediaInfo, contain
 		d.VideoCodec, d.MaxHeight = newV.Codec, newV.Height
 		d.ToneMap = false
 		d.StripDolbyVision = c.stripsDV(newV)
+		d.ConvertDolbyVision = false
 		return d
 	}
 	if d.VideoCopy {
@@ -332,6 +337,6 @@ func adaptToContract(old core.Decision, oldInfo, newInfo core.MediaInfo, contain
 		d.BitrateKbps = bitrateCeiling(c.height, c.codec)
 	}
 	d.ToneMap = c.tonemaps(newV)
-	d.StripDolbyVision = false
+	d.StripDolbyVision, d.ConvertDolbyVision = false, false
 	return d
 }

@@ -1308,6 +1308,7 @@ func (s *Session) failChunkRun(r *run, cr *chunkRun, path string, err error) {
 	p := r.proc
 	s.mu.Unlock()
 	p.Stop()
+	r.dvRunStop()
 }
 
 // failedProc is a run's process once its output is unusable.
@@ -1511,6 +1512,21 @@ func (s *Session) collectChunks(r *run, exited bool) {
 		if err := assembleChunks(file, s.container, o.chunks, s.removals.remove); err != nil {
 			s.log.Warn("assemble HLS segment", "run", r.seq, "segment", o.n, "err", err)
 			continue
+		}
+		if r.spec.Decision.VideoCopy && r.spec.Decision.ConvertDolbyVision {
+			if err := s.convertDVSegment(r, file); err != nil {
+				s.failChunkRun(r, cr, file, err)
+				return
+			}
+		}
+		if dvActive(r.spec.Decision) {
+			ctx, cancel := s.dvStopContext()
+			err := s.convertDVEncodedSegment(r, file, ctx)
+			cancel()
+			if err != nil {
+				s.failChunkRun(r, cr, file, fmt.Errorf("Dolby Vision segment %d: %w", o.n, err))
+				return
+			}
 		}
 		if cr.tsBoundary != nil {
 			s.mu.Lock()
