@@ -794,6 +794,10 @@ func httpVideoContainer(target string) string {
 }
 
 func outputContainer(caps core.ClientCaps, opts core.DecideOptions, videoCodec, audioCodec string) string {
+	// DASH is fMP4-only; the segment container is not a client choice.
+	if opts.Protocol == core.ProtocolDASH {
+		return ContainerFMP4
+	}
 	if opts.Protocol == core.ProtocolHTTP {
 		if videoCodec == "" {
 			return httpAudioContainer(caps, audioCodec)

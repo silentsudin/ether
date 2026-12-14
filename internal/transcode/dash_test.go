@@ -334,7 +334,7 @@ func TestDASHSessionManifestAndSegments(t *testing.T) {
 	args := fr.lastStart()
 	if argValue(args, "-f") != "dash" || argValue(args, "-seg_duration") != "1.000" || hasArg(args, "-ss") ||
 		argValue(args, "-adaptation_sets") != "id=0,streams=v id=1,streams=a" ||
-		argValue(args, "-format_options") != "movflags=+frag_discont" {
+		argValue(args, "-format_options") != "movflags=+frag_discont+skip_sidx" {
 		t.Errorf("ffmpeg args %v", args)
 	}
 

@@ -936,7 +936,7 @@ func applyLimitation(c *frontend.ClientCaps, a map[string]string) string {
 	case scope == "videoCodec" && strings.EqualFold(name, "video.DOVIProfile"):
 		profiles := strings.FieldsFunc(val, func(c rune) bool { return c == ',' || c == '|' })
 		if strings.EqualFold(typ, "match") && (a["scopeName"] == "*" || normalizeCodec(a["scopeName"]) == "hevc") &&
-			(a["protocol"] == "" || strings.EqualFold(a["protocol"], frontend.ProtocolHLS)) {
+			(a["protocol"] == "" || strings.EqualFold(a["protocol"], frontend.ProtocolHLS) || strings.EqualFold(a["protocol"], frontend.ProtocolDASH)) {
 			if slices.ContainsFunc(profiles, func(value string) bool { return strings.TrimSpace(value) == "8.1" }) {
 				c.DV81Declared = true
 				c.DolbyVision = true

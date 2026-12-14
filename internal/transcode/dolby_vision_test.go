@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -435,5 +436,87 @@ func TestDVFindLockedCoversVFRGapAndTailFill(t *testing.T) {
 	}
 	if _, err := d.findLocked(600000000); err == nil {
 		t.Fatal("findLocked accepted a timestamp far outside the source RPU range")
+	}
+}
+
+func TestDASHDolbyVisionMPDSignaling(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		info       core.MediaInfo
+		codec      string
+		transfer   string
+		profile    string
+		transferID int
+	}{
+		{"DV8.1", dv8QualityInfo(1, 1080), "dvh1.08.06/db1p", "PQ", "db1p", 16},
+		{"DV8.4", dv8QualityInfo(4, 1080), "dvh1.08.06/db4h", "HLG", "db4h", 18},
+		{"DV7", dv7QualityInfo(2160), "dvh1.08.06/db1p", "PQ", "db1p", 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", AudioCodec: "aac", AudioCopy: true, AudioStream: 1,
+				Container: ContainerFMP4, ConvertDolbyVision: true, MaxHeight: 720, BitrateKbps: 4000}
+			reps := dashReps(tc.info, d)
+			if len(reps) < 2 || reps[0].Kind != "video" {
+				t.Fatalf("reps = %+v", reps)
+			}
+			v := reps[0]
+			if v.SupplementalCodecs != "dvh1.08.06" || v.SupplementalProfiles != tc.profile || v.TransferCharacteristics != tc.transferID {
+				t.Fatalf("DV DASH rep = %+v", v)
+			}
+			mpd := string(renderMPD(20*time.Second, 2*time.Second, "init.mp4", "media.m4s", reps))
+			for _, want := range []string{
+				`xmlns:scte214="urn:scte:dash:scte214-extensions"`,
+				`scte214:supplementalCodecs="dvh1.08.06"`,
+				`scte214:supplementalProfiles="` + tc.profile + `"`,
+				`schemeIdUri="urn:mpeg:mpegB:cicp:MatrixCoefficients" value="9"`,
+				`schemeIdUri="urn:mpeg:mpegB:cicp:ColourPrimaries" value="9"`,
+				fmt.Sprintf(`schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="%d"`, tc.transferID),
+			} {
+				if !strings.Contains(mpd, want) {
+					t.Errorf("MPD lacks %q:\n%s", want, mpd)
+				}
+			}
+			if strings.Contains(mpd, "scte214") && strings.Contains(mpd, "dvh1") && strings.Contains(mpd, "db4h") && tc.profile == "db1p" {
+				t.Fatal("8.1 MPD advertised db4h")
+			}
+			// Without conversion there is no DV signalling.
+			plain := d
+			plain.ConvertDolbyVision = false
+			plainMPD := string(renderMPD(20*time.Second, 2*time.Second, "init.mp4", "media.m4s", dashReps(tc.info, plain)))
+			if strings.Contains(plainMPD, "scte214") || strings.Contains(plainMPD, "dvh1") || strings.Contains(plainMPD, "EssentialProperty") {
+				t.Fatalf("plain MPD advertised DV:\n%s", plainMPD)
+			}
+		})
+	}
+}
+
+func TestDASHCopiedDolbyVisionMPDSignaling(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		info     core.MediaInfo
+		profile  string
+		transfer int
+	}{
+		{"DV8.1-copy", dv8QualityInfo(1, 1080), "db1p", 16},
+		{"DV8.4-copy", dv8QualityInfo(4, 1080), "db4h", 18},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, AudioCodec: "aac", Container: ContainerFMP4}
+			reps := dashReps(tc.info, d)
+			if len(reps) < 2 || reps[0].SupplementalProfiles != tc.profile || reps[0].TransferCharacteristics != tc.transfer || reps[0].SupplementalCodecs != "dvh1.08.06" {
+				t.Fatalf("copied DV DASH rep = %+v", reps[0])
+			}
+			mpd := string(renderMPD(20*time.Second, 2*time.Second, "init.mp4", "media.m4s", reps))
+			if !strings.Contains(mpd, `scte214:supplementalProfiles="`+tc.profile+`"`) || !strings.Contains(mpd, `scte214:supplementalCodecs="dvh1.08.06"`) {
+				t.Fatalf("copied DV MPD lacks signalling:\n%s", mpd)
+			}
+			// A copied profile 7 stream is not advertised as profile 8.
+			dv7 := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, AudioCodec: "aac", Container: ContainerFMP4}
+			for _, r := range dashReps(dv7QualityInfo(2160), dv7) {
+				if r.SupplementalCodecs != "" {
+					t.Fatalf("copied DV7 rep advertised %+v", r)
+				}
+			}
+		})
 	}
 }

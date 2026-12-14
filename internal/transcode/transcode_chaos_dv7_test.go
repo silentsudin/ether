@@ -5,6 +5,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -497,6 +498,172 @@ func TestTranscodeChaosDV8Retention(t *testing.T) {
 			defer seekHS.Close()
 			seekInit := fetch(t, seekHS, InitSegment)
 			dvChaosVerify(t, e, info, dovi, seekInit, fetch(t, seekHS, 0), tc.compat, tc.transfer, "")
+		})
+	}
+}
+
+// dvDASHVerify checks the DASH MPD's Dolby Vision signalling and the delivered
+// initialization/media bytes of representation 0.
+func dvDASHVerify(t *testing.T, e *realEnv, info *core.MediaInfo, dovi string, ds core.DASHSession, compat int, transfer, brand string, level int) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	ds.ServeManifest(rec, httptest.NewRequest(http.MethodGet, "/start.mpd", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DASH MPD: %d %s", rec.Code, rec.Body.String())
+	}
+	mpd := rec.Body.String()
+	// The DV namespace and scte214 attributes must still leave a well-formed
+	// MPD; players parse the manifest before reading any representation.
+	var doc mpdDoc
+	if err := xml.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("DASH DV MPD XML: %v\n%s", err, mpd)
+	}
+	supp := fmt.Sprintf(`scte214:supplementalCodecs="dvh1.08.%02d"`, level)
+	if !strings.Contains(mpd, `xmlns:scte214="urn:scte:dash:scte214-extensions"`) ||
+		!strings.Contains(mpd, supp) || !strings.Contains(mpd, `scte214:supplementalProfiles="`+brand+`"`) {
+		t.Fatalf("DASH MPD lacks Dolby Vision signalling (%s/%s):\n%s", supp, brand, mpd)
+	}
+	wantTransfer := `schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="16"`
+	if transfer == "arib-std-b67" {
+		wantTransfer = `schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics" value="18"`
+	}
+	if !strings.Contains(mpd, wantTransfer) {
+		t.Fatalf("DASH MPD lacks %s:\n%s", wantTransfer, mpd)
+	}
+	init := dashGet(t, ds, 0, InitSegment)
+	segments := segmentCount(info.Duration, 2*time.Second)
+	if segments < 1 {
+		segments = 1
+	}
+	for seg := 0; seg < segments; seg++ {
+		dvChaosVerify(t, e, info, dovi, init, dashGet(t, ds, 0, seg), compat, transfer, "")
+	}
+}
+
+// TestTranscodeChaosDASHDVRetention exercises Dolby Vision conversion and
+// retention through DASH: DV7 copy and CPU-encode conversion, plus DV8.1 and
+// DV8.4 retention, checking both MPD signalling and every delivered segment.
+func TestTranscodeChaosDASHDVRetention(t *testing.T) {
+	vela := func() core.ClientCaps {
+		return core.ClientCaps{
+			Product: "Vela", Platform: "iOS", MaxHeight: 2160, HDR10: true, DolbyVision: true,
+			DVProfiles: []int{5, 8}, DV81Declared: true, DV84Declared: true, HLSContainers: []string{"fmp4"},
+			VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"},
+			Containers: []string{"mp4"}, HDRFormats: []string{"hdr10", "hlg", "dv"},
+		}
+	}
+	for _, tc := range []struct {
+		name, env string
+		compat    int
+		transfer  string
+		brand     string
+		dv7       bool
+	}{
+		{"DV8.1", "CHAOS_DV81", 1, "smpte2084", "db1p", false},
+		{"DV8.4", "CHAOS_DV84", 4, "arib-std-b67", "db4h", false},
+		{"DV7-encode", "CHAOS_DV7", 1, "smpte2084", "db1p", true},
+	} {
+		input := os.Getenv(tc.env)
+		if input == "" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRealEnv(t, WithoutHWDetection())
+			ctx := context.Background()
+			if !e.m.hardware().feat.hasEncoder("libx265") {
+				t.Skip("libx265 is not available in this ffmpeg build")
+			}
+			dovi := e.m.hardware().doviTool
+			if dovi == "" {
+				t.Skip("dovi_tool is not available to the transcoder")
+			}
+			data, err := os.ReadFile(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := "source-" + tc.name + ".mkv"
+			if !tc.dv7 {
+				name = "source-" + tc.name + ".mp4"
+			}
+			e.writeTemp(t, name, data)
+			info, err := e.m.Probe(ctx, e.url(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := info.Video()
+			if v == nil || !v.DolbyVision {
+				t.Fatalf("fixture is not Dolby Vision: %+v", v)
+			}
+			opts := allow()
+			opts.Protocol = core.ProtocolDASH
+			opts.DirectPlay, opts.DirectStream = false, false
+			d := e.m.Decide(*info, vela(), opts)
+			if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+				t.Fatalf("DASH encode conversion decision = %+v", d)
+			}
+			if err := e.m.AdmitDecision(*info, d); err != nil {
+				t.Fatalf("admission: %v", err)
+			}
+			id := "chaos-dash-dv-" + tc.name
+			ds := startDASH(t, e.m, core.HLSRequest{SessionID: id, InputURL: e.url(name), Info: *info, Decision: d, SegmentDuration: 2 * time.Second})
+			dvDASHVerify(t, e, info, dovi, ds, tc.compat, tc.transfer, tc.brand, v.DolbyVisionLevel)
+			e.m.Stop(id)
+
+			// A DASH resume/seek starts the encoder and sidecar at StartOffset;
+			// segment 1's RPUs must still align with its encoded pictures.
+			if info.Duration >= 4*time.Second {
+				seekID := id + "-seek"
+				seekDS := startDASH(t, e.m, core.HLSRequest{SessionID: seekID, InputURL: e.url(name), Info: *info, Decision: d,
+					SegmentDuration: 2 * time.Second, StartOffset: 2 * time.Second})
+				dvChaosVerify(t, e, info, dovi, dashGet(t, seekDS, 0, InitSegment), dashGet(t, seekDS, 0, 1), tc.compat, tc.transfer, "")
+				e.m.Stop(seekID)
+			}
+
+			if !tc.dv7 {
+				// DASH copy retention: a client that supports the source's DV8
+				// variant gets the original init/RPUs with the matching MPD
+				// signalling, without an encode.
+				copyOpts := opts
+				copyOpts.DirectStream = true
+				cd := e.m.Decide(*info, vela(), copyOpts)
+				if cd.Kind != core.DecisionRemux || !cd.VideoCopy || cd.ConvertDolbyVision || cd.StripDolbyVision || cd.Container != ContainerFMP4 {
+					t.Fatalf("DASH DV8 copy decision = %+v", cd)
+				}
+				if err := e.m.AdmitDecision(*info, cd); err != nil {
+					t.Fatalf("copy admission: %v", err)
+				}
+				cid := "chaos-dash-dv-copy-" + tc.name
+				cds := startDASH(t, e.m, core.HLSRequest{SessionID: cid, InputURL: e.url(name), Info: *info, Decision: cd, SegmentDuration: 2 * time.Second})
+				dvDASHVerify(t, e, info, dovi, cds, tc.compat, tc.transfer, tc.brand, v.DolbyVisionLevel)
+				e.m.Stop(cid)
+			}
+
+			if tc.dv7 {
+				// DASH copy conversion: a client that declares 8.1 but not 7
+				// gets the copied HEVC base with converted RPUs, no encoder.
+				copyOpts := opts
+				copyOpts.DirectStream = true
+				cd := e.m.Decide(*info, vela(), copyOpts)
+				if cd.Kind != core.DecisionRemux || !cd.VideoCopy || !cd.ConvertDolbyVision || cd.StripDolbyVision || cd.Container != ContainerFMP4 {
+					t.Fatalf("DASH copy conversion decision = %+v", cd)
+				}
+				if err := e.m.AdmitDecision(*info, cd); err != nil {
+					t.Fatalf("copy admission: %v", err)
+				}
+				cid := "chaos-dash-dv-copy-" + tc.name
+				cds := startDASH(t, e.m, core.HLSRequest{SessionID: cid, InputURL: e.url(name), Info: *info, Decision: cd, SegmentDuration: 2 * time.Second})
+				init := dashGet(t, cds, 0, InitSegment)
+				if !bytes.Contains(init, []byte("dvvC")) {
+					t.Fatal("DASH copy init lacks dvvC")
+				}
+				rec := httptest.NewRecorder()
+				cds.ServeManifest(rec, httptest.NewRequest(http.MethodGet, "/start.mpd", nil))
+				if !strings.Contains(rec.Body.String(), `scte214:supplementalProfiles="db1p"`) {
+					t.Fatalf("DASH copy MPD lacks db1p:\n%s", rec.Body.String())
+				}
+				dvChaosVerify(t, e, info, dovi, init, dashGet(t, cds, 0, 0), tc.compat, tc.transfer, "")
+				e.m.Stop(cid)
+			}
 		})
 	}
 }

@@ -46,7 +46,20 @@ func TestDecideDolbyVision81Conversion(t *testing.T) {
 		t.Fatalf("disabled conversion plan = %+v", d)
 	}
 
-	// No declared 8.1, explicit profile variants without 8.1, no DV, DASH,
+	// DASH is fMP4 too: copy and forced transcode keep the same conversion
+	// contract instead of degrading to the HDR10 base.
+	dashCopy := opts
+	dashCopy.Protocol = core.ProtocolDASH
+	if d := Decide(info, caps, dashCopy, pol); d.Kind != core.DecisionRemux || !d.VideoCopy || !d.ConvertDolbyVision || d.StripDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("DASH copy conversion plan = %+v", d)
+	}
+	dashForced := forced
+	dashForced.Protocol = core.ProtocolDASH
+	if d := Decide(info, caps, dashForced, pol); d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+		t.Fatalf("DASH encode conversion plan = %+v", d)
+	}
+
+	// No declared 8.1, explicit profile variants without 8.1, no DV,
 	// download or no HDR10 display all fall back to the HDR10 base encode.
 	for _, tc := range []struct {
 		name string
@@ -56,7 +69,6 @@ func TestDecideDolbyVision81Conversion(t *testing.T) {
 		{"variants exclude 8.1", func(c *core.ClientCaps, _ *core.DecideOptions) { c.DVProfileVariants = []string{"7", "8.4"} }},
 		{"no Dolby Vision", func(c *core.ClientCaps, _ *core.DecideOptions) { c.DolbyVision = false }},
 		{"no HDR10", func(c *core.ClientCaps, _ *core.DecideOptions) { c.HDR10 = false; c.HDRFormats = []string{"dv"} }},
-		{"DASH", func(_ *core.ClientCaps, o *core.DecideOptions) { o.Protocol = core.ProtocolDASH }},
 		{"download", func(c *core.ClientCaps, _ *core.DecideOptions) { c.Download = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,6 +206,44 @@ func TestDecideDolbyVisionRetentionDV81AndDV84(t *testing.T) {
 			cpu := Policy{HEVCSoftware: true, DolbyVisionConversion: true}
 			if d := Decide(tc.info, noDecl, opts, cpu); d.ConvertDolbyVision || !d.ToneMap || d.VideoCodec != "h264" {
 				t.Fatalf("%s CPU without declaration = %+v", tc.name, d)
+			}
+		})
+	}
+}
+
+// Plex for Apple TV accepts a Dolby Vision decision and then never renders it;
+// the registry quirk deliberately delivers the HDR10 base instead. Cover both
+// HLS and DASH so enabling DASH conversion cannot bypass the quirk.
+func TestDecidePlexAppleTVKeepsHDR10Base(t *testing.T) {
+	info := dv7QualityInfo(2160)
+	caps := core.ClientCaps{
+		Product: "Plex for Apple TV", Platform: "tvOS", MaxHeight: 2160, HDR10: true, DolbyVision: true,
+		DVProfiles: []int{7, 8}, DVProfileVariants: []string{"7", "8.1"}, DV81Declared: true,
+		VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"},
+		Containers: []string{"mp4", "mkv", "mpegts"}, HLSContainers: []string{"fmp4"},
+	}
+	pol := Policy{HEVCEncoder: true, HEVCHardware: true, DolbyVisionConversion: true}
+	for _, proto := range []string{core.ProtocolHLS, core.ProtocolDASH} {
+		t.Run(proto, func(t *testing.T) {
+			opts := allow()
+			opts.Protocol = proto
+			// A copy/remux must carry only the base layer.
+			cd := Decide(info, caps, opts, pol)
+			if cd.Kind != core.DecisionRemux || !cd.VideoCopy || cd.ConvertDolbyVision || !cd.StripDolbyVision {
+				t.Fatalf("Apple TV copy plan = %+v", cd)
+			}
+			if !strings.Contains(cd.Reason, "native Plex Apple TV compatibility") {
+				t.Fatalf("Apple TV copy reason = %q", cd.Reason)
+			}
+			// A forced encode keeps the HDR10 HEVC base, never converted DV.
+			forced := opts
+			forced.DirectPlay, forced.DirectStream = false, false
+			ed := Decide(info, caps, forced, pol)
+			if ed.Kind != core.DecisionTranscode || ed.VideoCodec != "hevc" || ed.ToneMap || ed.ConvertDolbyVision {
+				t.Fatalf("Apple TV encode plan = %+v", ed)
+			}
+			if !strings.Contains(ed.Reason, "native Plex Apple TV compatibility") {
+				t.Fatalf("Apple TV encode reason = %q", ed.Reason)
 			}
 		})
 	}

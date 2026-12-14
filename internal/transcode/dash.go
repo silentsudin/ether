@@ -50,6 +50,12 @@ type dashRep struct {
 	SampleRate    int
 	ChannelLayout string
 	Channels      int
+	// Dolby Vision profile 8 signalling for a converted or retained stream:
+	// the base HEVC codec stays in @codecs, while scte214 carries the Dolby
+	// Vision codec string and compatibility brand (Dolby's DASH signalling).
+	SupplementalCodecs      string
+	SupplementalProfiles    string
+	TransferCharacteristics int // CICP transfer: 16 = PQ, 18 = HLG
 }
 
 func (r dashRep) mimeType() string {
@@ -142,6 +148,30 @@ func writeDASHSegmentTemplate(b *bytes.Buffer, timescale, segTicks int64, entrie
 	b.WriteString("\t\t\t</SegmentTemplate>\n")
 }
 
+// writeDASHDolbyVisionAttrs adds Dolby's scte214 codec and brand attributes to
+// a Representation element when the stream carries Dolby Vision profile 8.
+func writeDASHDolbyVisionAttrs(b *bytes.Buffer, r dashRep) {
+	if r.SupplementalCodecs == "" {
+		return
+	}
+	fmt.Fprintf(b, ` scte214:supplementalCodecs="%s" scte214:supplementalProfiles="%s"`,
+		html.EscapeString(r.SupplementalCodecs), html.EscapeString(r.SupplementalProfiles))
+}
+
+// writeDASHDolbyVisionProperties adds the CICP colour properties that make a
+// Dolby Vision representation's base layer unambiguous to DASH players.
+func writeDASHDolbyVisionProperties(b *bytes.Buffer, r dashRep) {
+	if r.SupplementalCodecs == "" {
+		return
+	}
+	if r.TransferCharacteristics == 0 {
+		r.TransferCharacteristics = 16
+	}
+	b.WriteString("\t\t\t\t<EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:MatrixCoefficients\" value=\"9\"/>\n")
+	b.WriteString("\t\t\t\t<EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"9\"/>\n")
+	fmt.Fprintf(b, "\t\t\t\t<EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"%d\"/>\n", r.TransferCharacteristics)
+}
+
 // renderMPD writes the static, full-length MPD of a session: one
 // AdaptationSet per representation, segments numbered from 0 with a fixed
 // duration, so players can seek anywhere before anything is transcoded.
@@ -168,11 +198,21 @@ func renderMPDWithPlan(duration, segDur, minBuffer time.Duration, plan *Timeline
 			maxSeg = d
 		}
 	}
+	hasDV := false
+	for _, r := range reps {
+		if r.SupplementalCodecs != "" {
+			hasDV = true
+			break
+		}
+	}
 	var b bytes.Buffer
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
 	b.WriteString(`<MPD xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"` + "\n")
 	b.WriteString("\t" + `xmlns="urn:mpeg:dash:schema:mpd:2011"` + "\n")
 	b.WriteString("\t" + `xmlns:xlink="http://www.w3.org/1999/xlink"` + "\n")
+	if hasDV {
+		b.WriteString("\t" + `xmlns:scte214="urn:scte:dash:scte214-extensions"` + "\n")
+	}
 	b.WriteString("\t" + `xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 http://standards.iso.org/ittf/PubliclyAvailableStandards/MPEG-DASH_schema_files/DASH-MPD.xsd"` + "\n")
 	b.WriteString("\t" + `profiles="urn:mpeg:dash:profile:isoff-live:2011"` + "\n")
 	b.WriteString("\t" + `type="static"` + "\n")
@@ -216,7 +256,10 @@ func renderMPDWithPlan(duration, segDur, minBuffer time.Duration, plan *Timeline
 			if r.Width > 0 && r.Height > 0 {
 				fmt.Fprintf(&b, " width=\"%d\" height=\"%d\"", r.Width, r.Height)
 			}
-			b.WriteString(">\n\t\t\t</Representation>\n")
+			writeDASHDolbyVisionAttrs(&b, r)
+			b.WriteString(">\n")
+			writeDASHDolbyVisionProperties(&b, r)
+			b.WriteString("\t\t\t</Representation>\n")
 		}
 		b.WriteString("\t\t</AdaptationSet>\n")
 		reps = rest
@@ -238,7 +281,9 @@ func renderMPDWithPlan(duration, segDur, minBuffer time.Duration, plan *Timeline
 			if r.Width > 0 && r.Height > 0 {
 				fmt.Fprintf(&b, " width=\"%d\" height=\"%d\"", r.Width, r.Height)
 			}
+			writeDASHDolbyVisionAttrs(&b, r)
 			b.WriteString(">\n")
+			writeDASHDolbyVisionProperties(&b, r)
 		}
 		b.WriteString("\t\t\t</Representation>\n")
 		b.WriteString("\t\t</AdaptationSet>\n")
@@ -295,6 +340,31 @@ func dashReps(info core.MediaInfo, d core.Decision) []dashRep {
 			}
 		}
 		r.Codecs = estimateCodecs(codec, profile, h, depth)
+		if d.ConvertDolbyVision {
+			if t, ok := dvTargetFor(v); ok && v.DolbyVisionLevel > 0 {
+				r.SupplementalCodecs = fmt.Sprintf("dvh1.08.%02d", v.DolbyVisionLevel)
+				r.SupplementalProfiles = t.brand()
+				r.TransferCharacteristics = 16 // PQ
+				if t.Base == rangeHLG {
+					r.TransferCharacteristics = 18 // HLG
+				}
+			}
+		} else if d.VideoCopy && !d.StripDolbyVision && v.DolbyVisionProfile == 8 && v.DolbyVisionLevel > 0 {
+			// A copied profile 8 stream carries its original dvvC; advertise
+			// the same variant HLS does so DASH players select the DV decoder
+			// instead of treating the base layer as plain HDR10/HLG.
+			brand := ""
+			switch v.DolbyVisionCompatibilityID {
+			case 1:
+				brand, r.TransferCharacteristics = "db1p", 16
+			case 4:
+				brand, r.TransferCharacteristics = "db4h", 18
+			}
+			if brand != "" {
+				r.SupplementalCodecs = fmt.Sprintf("dvh1.08.%02d", v.DolbyVisionLevel)
+				r.SupplementalProfiles = brand
+			}
+		}
 		reps = append(reps, r)
 	}
 	if a := findStream(info, d.AudioStream, "audio"); a != nil {

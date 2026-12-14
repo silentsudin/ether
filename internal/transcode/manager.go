@@ -1098,7 +1098,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	// source. Any other shape degrades to the HDR10 base instead of
 	// advertising Dolby Vision it cannot deliver.
 	convertOK := d.VideoCopy || (d.Kind == core.DecisionTranscode && d.VideoCodec == "hevc" && !d.ToneMap)
-	if d.ConvertDolbyVision && (!convertOK || proto != core.ProtocolHLS || d.Container != ContainerFMP4 || hw.doviTool == "" ||
+	if d.ConvertDolbyVision && (!convertOK || (proto != core.ProtocolHLS && proto != core.ProtocolDASH) || d.Container != ContainerFMP4 || hw.doviTool == "" ||
 		req.LiveInput || req.ArchiveInput || req.MeasuredArchive || req.Ramp.Version != 0) {
 		d.StripDolbyVision = d.VideoCopy
 		d.ConvertDolbyVision = false

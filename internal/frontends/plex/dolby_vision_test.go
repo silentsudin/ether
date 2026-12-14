@@ -142,6 +142,14 @@ func TestPlexDOVIProfile84Declaration(t *testing.T) {
 	if c.DV81Declared || c.DV84Declared || c.DolbyVision {
 		t.Fatalf("notMatch * caps = DV81:%v DV84:%v DV:%v", c.DV81Declared, c.DV84Declared, c.DolbyVision)
 	}
+	// A DASH plan uses the same player capability limitation; declaring 8.1
+	// or 8.4 for DASH must not be discarded by the HLS-only protocol check.
+	dash := core.ClientCaps{Product: "Plex", Platform: "Android", DolbyVision: true, DVProfiles: []int{5, 8}}
+	applyLimitation(&dash, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "match", "value": "8.1", "protocol": "dash"})
+	applyLimitation(&dash, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "match", "value": "8.4", "protocol": "dash"})
+	if !dash.DV81Declared || !dash.DV84Declared || !dash.DolbyVision {
+		t.Fatalf("DASH match 8.1/8.4 caps = DV81:%v DV84:%v DV:%v", dash.DV81Declared, dash.DV84Declared, dash.DolbyVision)
+	}
 }
 
 func TestDolbyVisionRetainedTranscodeCarries84(t *testing.T) {

@@ -19,12 +19,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 )
 
-// Open-GOP HEVC in HLS fMP4. A CRA keyframe decodes before the leading
-// pictures it presents after, so its composition offset is larger than the
-// stream's reorder delay. hlsenc's mp4 muxer (dash mode) used to rewrite
-// it to the previous fragment's end, presenting every CRA 0.125s early
-// (x265 defaults at 24fps), and chunk slotting read the decode time, a
-// segment early.
+// Open-GOP HEVC in fMP4 HLS and DASH. A CRA keyframe decodes before the
+// leading pictures it presents after, so its composition offset is larger
+// than the stream's reorder delay. hlsenc's and dash's mp4 muxer used to
+// write a sidx and rewrite the CRA to the previous fragment's end,
+// presenting it 0.125s early (x265 defaults at 24fps): HLS chunk slotting
+// read the decode time a segment early, and DASH produced a duplicate
+// presentation time with a leading B-frame. Both muxers skip the unused
+// sidx.
 
 func TestHLSFMP4MuxSkipsSidx(t *testing.T) {
 	s := runSpec{Decision: core.Decision{Container: ContainerFMP4, VideoCopy: true}, Dir: t.TempDir(), Playlist: "p.m3u8", InitName: "init.mp4"}
@@ -40,8 +42,8 @@ func TestHLSFMP4MuxSkipsSidx(t *testing.T) {
 		t.Errorf("TS segment options %q", got)
 	}
 	s.Decision.Container, s.Protocol = ContainerFMP4, core.ProtocolDASH
-	if got := argValue(buildArgs(s), "-format_options"); got != "movflags=+frag_discont" {
-		t.Errorf("DASH format options changed: %q", got)
+	if got := argValue(buildArgs(s), "-format_options"); got != "movflags=+frag_discont+skip_sidx" {
+		t.Errorf("DASH format options: %q", got)
 	}
 }
 

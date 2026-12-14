@@ -1464,7 +1464,13 @@ func dashMuxArgs(s runSpec) []string {
 		"-max_muxing_queue_size", "4096",
 		"-f", "dash",
 		"-dash_segment_type", "mp4",
-		"-format_options", "movflags=+frag_discont",
+		// skip_sidx: the dash muxer rewrites each fragment's first
+		// presentation time to the previous fragment's end to keep sidx
+		// contiguous. For an open-GOP keyframe (HEVC CRA) that presents
+		// after its leading pictures, that moves the keyframe before them
+		// and duplicates a B-frame's PTS. The MPD uses SegmentTemplate,
+		// not sidx, so the index is not needed.
+		"-format_options", "movflags=+frag_discont+skip_sidx",
 		"-use_template", "1",
 		"-use_timeline", "0",
 		"-seg_duration", secs(chunk),

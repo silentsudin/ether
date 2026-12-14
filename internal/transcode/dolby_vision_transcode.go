@@ -465,8 +465,8 @@ func (d *dvRun) findLocked(pts int64) ([]byte, error) {
 }
 
 // dvSidecarArgs builds the video-copy fMP4 command reading the same input and
-// seek as the encoder. It only supports the plain VOD fMP4 HLS run shape the
-// encoder conversion uses; other shapes keep the HDR10 base layer.
+// seek as the encoder. It only supports the plain VOD fMP4 HLS/DASH run shape
+// the encoder conversion uses; other shapes keep the HDR10 base layer.
 func dvSidecarArgs(s runSpec) ([]string, error) {
 	d := s.Decision
 	v := s.Info.Video()
@@ -479,8 +479,8 @@ func dvSidecarArgs(s runSpec) ([]string, error) {
 		return nil, errors.New("encoded Dolby Vision conversion needs a plain seekable VOD run")
 	case s.RampClock:
 		return nil, errors.New("encoded Dolby Vision conversion does not support fast-start ramp clocks")
-	case s.Protocol != "" && s.Protocol != core.ProtocolHLS:
-		return nil, errors.New("encoded Dolby Vision conversion needs HLS output")
+	case s.Protocol != "" && s.Protocol != core.ProtocolHLS && s.Protocol != core.ProtocolDASH:
+		return nil, errors.New("encoded Dolby Vision conversion needs HLS or DASH output")
 	case s.Target != nil || s.PictureCrop != nil:
 		return nil, errors.New("encoded Dolby Vision conversion does not support a cropped output contract")
 	case s.Info.Container == "mpegts" || s.Info.Container == "mpeg":

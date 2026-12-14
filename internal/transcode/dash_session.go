@@ -86,6 +86,7 @@ func dashDecision(info core.MediaInfo, d core.Decision) core.Decision {
 	if v := info.Video(); v != nil && d.VideoCopy && !dashVideoOK(v.Codec) {
 		d.VideoCopy = false
 		d.VideoCodec = "h264"
+		d.ConvertDolbyVision = false
 		if d.MaxHeight <= 0 || d.MaxHeight > 1080 {
 			d.MaxHeight = min(max(v.Height, 0), 1080)
 		}
@@ -398,6 +399,17 @@ func (s *Session) collectDASH(r *run, exited bool) {
 				}
 				break
 			}
+			// Dolby Vision conversion for DASH: patch the video
+			// representation's initialization segment before it is parsed
+			// or published, then rewrite each video chunk before it is
+			// scanned and regrouped.
+			dvConvert := r.spec.Decision.ConvertDolbyVision && tr.rep == 0 && s.info.Video() != nil
+			if dvConvert && tr.init == nil {
+				if _, err := s.ensureDV81Init(r); err != nil {
+					s.failDASHRun(r, fmt.Errorf("prepare DASH Dolby Vision init: %w", err))
+					return
+				}
+			}
 			if tr.init == nil {
 				// The muxer writes the init segment before the first chunk.
 				b, err := readMuxOutput(filepath.Join(dr.dir, dashInitFile(tr.rep)))
@@ -416,6 +428,20 @@ func (s *Session) collectDASH(r *run, exited bool) {
 				name := fmt.Sprintf("init-%d-%d.mp4", st, r.seq)
 				if err := os.WriteFile(filepath.Join(s.dir, name), tr.init, 0o644); err == nil {
 					inits = append(inits, initPub{t: st, file: name, info: tr.info})
+				}
+			}
+			if dvConvert {
+				var convertErr error
+				if dvActive(r.spec.Decision) {
+					ctx, cancel := s.dvStopContext()
+					convertErr = s.convertDVEncodedSegment(r, chunk, ctx)
+					cancel()
+				} else {
+					convertErr = s.convertDVSegment(r, chunk)
+				}
+				if convertErr != nil {
+					s.failDASHRun(r, fmt.Errorf("Dolby Vision DASH rep %d chunk %d: %w", tr.rep, tr.next, convertErr))
+					return
 				}
 			}
 			c, err := scanChunk(chunk, tr.info)

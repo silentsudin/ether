@@ -338,8 +338,8 @@ func canConvertDV81(v *core.StreamInfo, caps core.ClientCaps, opts core.DecideOp
 	if !dv7Input(v) || caps.DolbyVisionBaseOnly || caps.ExplicitNoHDR || !caps.DolbyVision ||
 		(caps.DVProfilesExplicit && len(caps.DVProfiles) == 0) ||
 		(len(caps.DVProfiles) > 0 && !slices.Contains(caps.DVProfiles, 8)) ||
-		!opts.DirectStream || (opts.Protocol != "" && opts.Protocol != core.ProtocolHLS) || caps.Download ||
-		HLSContainer(caps, "hevc", "aac") != ContainerFMP4 ||
+		!opts.DirectStream || (opts.Protocol != "" && opts.Protocol != core.ProtocolHLS && opts.Protocol != core.ProtocolDASH) || caps.Download ||
+		(opts.Protocol != core.ProtocolDASH && HLSContainer(caps, "hevc", "aac") != ContainerFMP4) ||
 		supportsDVStream(caps, v, true) {
 		return false
 	}
@@ -370,8 +370,8 @@ func canConvertDV81Encoded(v *core.StreamInfo, caps core.ClientCaps, opts core.D
 		(caps.DVProfilesExplicit && len(caps.DVProfiles) == 0) ||
 		(len(caps.DVProfiles) > 0 && !slices.Contains(caps.DVProfiles, 8)) ||
 		!caps.HDR10 || (len(caps.VideoCodecs) > 0 && !caps.SupportsVideo("hevc")) ||
-		(opts.Protocol != "" && opts.Protocol != core.ProtocolHLS) || caps.Download ||
-		HLSContainer(caps, "hevc", "aac") != ContainerFMP4 {
+		(opts.Protocol != "" && opts.Protocol != core.ProtocolHLS && opts.Protocol != core.ProtocolDASH) || caps.Download ||
+		(opts.Protocol != core.ProtocolDASH && HLSContainer(caps, "hevc", "aac") != ContainerFMP4) {
 		return false
 	}
 	declared := caps.DV81Declared
@@ -410,7 +410,13 @@ func dv7Input(v *core.StreamInfo) bool {
 // variant before any segment carrying converted or retained RPUs is published. It re-checks the file because
 // chunked/re-initialized runs can rewrite the run init after the first patch.
 func (s *Session) ensureDV81Init(r *run) (dv81Init, error) {
-	initPath := filepath.Join(r.spec.Dir, r.spec.InitName)
+	initName := r.spec.InitName
+	if r.spec.Protocol == core.ProtocolDASH {
+		// A DASH run's muxer writes one init per representation into its run
+		// directory; the video representation is always muxer track 0.
+		initName = dashInitFile(0)
+	}
+	initPath := filepath.Join(r.spec.Dir, initName)
 	init, err := os.ReadFile(initPath)
 	if err != nil {
 		return dv81Init{}, err
