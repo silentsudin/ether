@@ -18,10 +18,20 @@ func dv7QualityInfo(h int) core.MediaInfo {
 	return info
 }
 
+func dv8QualityInfo(compat, h int) core.MediaInfo {
+	info := dv7QualityInfo(h)
+	v := &info.Streams[0]
+	v.DolbyVisionProfile, v.DolbyVisionCompatibilityID = 8, compat
+	if compat == 4 {
+		v.ColorTransfer = "arib-std-b67"
+	}
+	return info
+}
+
 func velaDVCaps() core.ClientCaps {
 	return core.ClientCaps{
 		Product: "Vela", Platform: "iOS", HDR10: true, DolbyVision: true,
-		DVProfiles: []int{5, 8}, DV81Declared: true,
+		DVProfiles: []int{5, 8}, DV81Declared: true, DV84Declared: true,
 		HLSContainers: []string{"fmp4"}, Containers: []string{"mp4"},
 		VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"},
 		HDRFormats: []string{"hdr10", "hlg", "dv"},
@@ -238,5 +248,66 @@ func TestQualityExplicitDolbyVision81CPUOnly(t *testing.T) {
 		if q.Decision.ConvertDolbyVision || q.Rung.DynamicRange != "sdr" || q.Decision.VideoCodec != "h264" {
 			t.Fatalf("non-DV HDR CPU variant changed: %+v", q)
 		}
+	}
+}
+
+func TestQualityExplicitDolbyVisionRetentionDV81AndDV84(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		info   core.MediaInfo
+		brand  string
+		codec  string
+		expect string
+	}{
+		{"DV8.1", dv8QualityInfo(1, 2160), "db1p", "hevc", "dvh1.08.06/db1p"},
+		{"DV8.4", dv8QualityInfo(4, 2160), "db4h", "hevc", "dvh1.08.06/db4h"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := velaDVCaps()
+			// The base is a copied stream that kept its Dolby Vision; the
+			// converted rungs attach retained RPUs to new encodes.
+			base := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, AudioStream: 1, SubtitleStream: -1, Container: ContainerFMP4}
+			for _, support := range []QualitySupport{
+				{HEVC: true, ToneMap: true, DolbyVisionConversion: true},
+				{SoftwareHEVC: true, ToneMap: true, DolbyVisionConversion: true},
+			} {
+				variants, limits := VelaQualityVariants(tc.info, base, caps, 0, 0, 0, support)
+				converted, sdr := 0, 0
+				for _, q := range variants {
+					if q.Rung.DynamicRange == "sdr" {
+						sdr++
+						continue
+					}
+					converted++
+					if !q.Decision.ConvertDolbyVision || q.Decision.VideoCodec != "hevc" || q.Decision.ToneMap || q.Rung.SupplementalCodecs != tc.expect || q.Rung.Codec != tc.codec {
+						t.Fatalf("%s converted rung (%+v) = %+v", tc.name, support, q)
+					}
+				}
+				if converted == 0 || sdr == 0 {
+					t.Fatalf("%s converted=%d sdr=%d limits=%+v", tc.name, converted, sdr, limits)
+				}
+			}
+
+			// Without the exact declaration the HDR rungs stay base-layer
+			// only; on CPU they remain H.264 SDR.
+			noDecl := caps
+			if tc.info.Video().DolbyVisionCompatibilityID == 4 {
+				noDecl.DV84Declared = false
+			} else {
+				noDecl.DV81Declared = false
+			}
+			variants, _ := VelaQualityVariants(tc.info, base, noDecl, 0, 0, 0, QualitySupport{SoftwareHEVC: true, ToneMap: true, DolbyVisionConversion: true})
+			for _, q := range variants {
+				if q.Decision.ConvertDolbyVision || q.Rung.DynamicRange == "dv" || q.Rung.SupplementalCodecs != "" {
+					t.Fatalf("%s undocumented variant converted: %+v", tc.name, q)
+				}
+			}
+			hwVariants, _ := VelaQualityVariants(tc.info, base, noDecl, 0, 0, 0, QualitySupport{HEVC: true, ToneMap: true, DolbyVisionConversion: true})
+			for _, q := range hwVariants {
+				if q.Decision.ConvertDolbyVision || q.Rung.DynamicRange == "dv" || q.Rung.SupplementalCodecs != "" {
+					t.Fatalf("%s hardware undocumented variant converted: %+v", tc.name, q)
+				}
+			}
+		})
 	}
 }

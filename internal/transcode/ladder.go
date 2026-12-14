@@ -363,7 +363,11 @@ func (s *Session) rungsLocked() []core.HLSRung {
 		}
 		supplemental := ""
 		if v := s.info.Video(); v != nil && r.decision.ConvertDolbyVision && v.DolbyVisionLevel > 0 {
-			supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+			brand := "db1p"
+			if t, ok := dvTargetFor(v); ok {
+				brand = t.brand()
+			}
+			supplemental = dv8Supplemental(v.DolbyVisionLevel, brand)
 		}
 		out = append(out, core.HLSRung{
 			SupplementalCodecs: supplemental,

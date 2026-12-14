@@ -16,6 +16,9 @@ func TestVelaDV81DeclarationSurvivesRegistryPrefill(t *testing.T) {
 	if !cc.DV81Declared {
 		t.Fatal("declared 8.1 was lost behind the registry profiles")
 	}
+	if !cc.DV84Declared {
+		t.Fatal("declared 8.4 was lost behind the registry profiles")
+	}
 	if len(cc.DVProfiles) != 2 || cc.DVProfiles[0] != 5 || cc.DVProfiles[1] != 8 {
 		t.Fatalf("registry profiles changed: %v", cc.DVProfiles)
 	}
@@ -33,6 +36,12 @@ func TestVelaDV81DeclarationSurvivesRegistryPrefill(t *testing.T) {
 		velaDolbyVisionProfiles(&c, client{HDR: []string{"hdr10", "dv"}, DolbyVisionProfiles: tc.profiles})
 		if c.DV81Declared {
 			t.Errorf("%s: DV81Declared=true", tc.name)
+		}
+		if tc.name == "no 8.1" && !c.DV84Declared {
+			t.Errorf("no 8.1: DV84Declared=false despite declared 8.4")
+		}
+		if tc.name != "no 8.1" && c.DV84Declared {
+			t.Errorf("%s: DV84Declared=true", tc.name)
 		}
 	}
 }

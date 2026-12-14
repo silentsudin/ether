@@ -5,6 +5,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -182,6 +183,11 @@ func dv7ChaosCommand(t *testing.T, e *realEnv, bin string, args ...string) []byt
 
 func dv7ChaosVerify(t *testing.T, e *realEnv, info *core.MediaInfo, dovi string, init, segment []byte, wantL5 string) {
 	t.Helper()
+	dvChaosVerify(t, e, info, dovi, init, segment, 1, "smpte2084", wantL5)
+}
+
+func dvChaosVerify(t *testing.T, e *realEnv, info *core.MediaInfo, dovi string, init, segment []byte, compat int, transfer, wantL5 string) {
+	t.Helper()
 	v := info.Video()
 	if v == nil {
 		t.Fatal("fixture has no video")
@@ -199,8 +205,8 @@ func dv7ChaosVerify(t *testing.T, e *realEnv, info *core.MediaInfo, dovi string,
 		t.Fatal(err)
 	}
 	gv := got.Video()
-	if gv == nil || !gv.DolbyVision || gv.DolbyVisionProfile != 8 || gv.DolbyVisionCompatibilityID != 1 || gv.DolbyVisionLevel != v.DolbyVisionLevel || gv.CodecTag != "hvc1" || gv.ColorTransfer != "smpte2084" {
-		t.Fatalf("delivered video = %+v\n%s", gv, probe)
+	if gv == nil || !gv.DolbyVision || gv.DolbyVisionProfile != 8 || gv.DolbyVisionCompatibilityID != compat || gv.DolbyVisionLevel != v.DolbyVisionLevel || gv.CodecTag != "hvc1" || gv.ColorTransfer != transfer {
+		t.Fatalf("delivered video = %+v (want profile 8 compat %d, transfer %s)\n%s", gv, compat, transfer, probe)
 	}
 	// Inspect the elementary stream: no profile 7 RPUs or EL NALs remain.
 	raw := e.writeTemp(t, "out.hevc", nil)
@@ -232,7 +238,7 @@ func dv7ChaosVerify(t *testing.T, e *realEnv, info *core.MediaInfo, dovi string,
 	if wantL5 != "" && !strings.Contains(doviInfo, wantL5) {
 		t.Fatalf("converted RPU lacks %s:\n%s", wantL5, doviInfo)
 	}
-	t.Logf("delivered DV8.1: %s", strings.TrimSpace(strings.Split(doviInfo, "\n")[0]))
+	t.Logf("delivered DV8 (compat %d): %s", compat, strings.TrimSpace(strings.Split(doviInfo, "\n")[0]))
 }
 
 // TestTranscodeChaosDV7CPUOnly exercises the libx265 route on a host with no
@@ -394,4 +400,103 @@ func TestTranscodeChaosDV7CPUOnly(t *testing.T) {
 		}
 		dv7ChaosVerify(t, e, info, dovi, fetchRung(InitSegment), fetchRung(0), wantL5)
 	})
+}
+
+// TestTranscodeChaosDV8Retention exercises existing DV8.1 (HDR10 base) and
+// DV8.4 (HLG base) sources through a forced libx265 encode. Unlike profile 7,
+// no profile conversion is needed: the source RPUs are retained and attached
+// to the new pictures, and the output keeps the matching compatibility ID and
+// base-layer transfer.
+//
+//	CHAOS_DV81=/path/to/dv81.mp4 CHAOS_DV84=/path/to/dv84.mp4 \
+//	  go test -tags transcodechaos -run TestTranscodeChaosDV8Retention -v ./internal/transcode
+func TestTranscodeChaosDV8Retention(t *testing.T) {
+	for _, tc := range []struct {
+		name, env  string
+		compat     int
+		transfer   string
+		brand      string
+		videoRange string
+	}{
+		{"DV8.1", "CHAOS_DV81", 1, "smpte2084", "db1p", "PQ"},
+		{"DV8.4", "CHAOS_DV84", 4, "arib-std-b67", "db4h", "HLG"},
+	} {
+		input := os.Getenv(tc.env)
+		if input == "" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRealEnv(t, WithoutHWDetection())
+			ctx := context.Background()
+			if !e.m.hardware().feat.hasEncoder("libx265") {
+				t.Skip("libx265 is not available in this ffmpeg build")
+			}
+			dovi := e.m.hardware().doviTool
+			if dovi == "" {
+				t.Skip("dovi_tool is not available to the transcoder")
+			}
+			data, err := os.ReadFile(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.writeTemp(t, "source-"+tc.name+".mp4", data)
+			info, err := e.m.Probe(ctx, e.url("source-"+tc.name+".mp4"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := info.Video()
+			if v == nil || !v.DolbyVision || v.DolbyVisionProfile != 8 || v.DolbyVisionCompatibilityID != tc.compat || v.ColorTransfer != tc.transfer {
+				t.Skipf("fixture is not DV profile 8 compat %d (%s): %+v", tc.compat, tc.transfer, v)
+			}
+			if info.Duration < 4*time.Second {
+				t.Skipf("fixture must be at least 4s to check a second segment")
+			}
+			vela := core.ClientCaps{
+				Product: "Vela", Platform: "iOS", MaxHeight: 2160, HDR10: true, DolbyVision: true,
+				DVProfiles: []int{5, 8}, DV81Declared: true, DV84Declared: true, HLSContainers: []string{"fmp4"},
+				VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"},
+				Containers: []string{"mp4"}, HDRFormats: []string{"hdr10", "hlg", "dv"},
+			}
+			opts := allow()
+			opts.Protocol = core.ProtocolHLS
+			opts.DirectPlay, opts.DirectStream = false, false
+			d := e.m.Decide(*info, vela, opts)
+			if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+				t.Fatalf("CPU forced transcode decision = %+v", d)
+			}
+			if err := e.m.AdmitDecision(*info, d); err != nil {
+				t.Fatalf("admission: %v", err)
+			}
+			// The encode keeps the source base-layer transfer and advertises the
+			// matching profile 8 variant.
+			attrs := HLSVariantAttributes(*info, d)
+			if !strings.Contains(attrs, `SUPPLEMENTAL-CODECS="dvh1.08.`+fmt.Sprintf("%02d", v.DolbyVisionLevel)+`/`+tc.brand+`"`) ||
+				!strings.Contains(attrs, ",VIDEO-RANGE="+tc.videoRange) {
+				t.Fatalf("master attributes = %s", attrs)
+			}
+			hs, err := e.m.StartHLS(ctx, core.HLSRequest{SessionID: "chaos-dv8-" + tc.name, InputURL: e.url("source-" + tc.name + ".mp4"), Info: *info, Decision: d, Protocol: core.ProtocolHLS, SegmentDuration: 2 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hs.Close()
+			init := fetch(t, hs, InitSegment)
+			segments := segmentCount(info.Duration, 2*time.Second)
+			if segments < 1 {
+				segments = 1
+			}
+			for seg := 0; seg < segments; seg++ {
+				dvChaosVerify(t, e, info, dovi, init, fetch(t, hs, seg), tc.compat, tc.transfer, "")
+			}
+
+			// A resume/seek starts the encoder and sidecar at StartOffset; the
+			// retained RPUs must still align with the encoded pictures.
+			seekHS, err := e.m.StartHLS(ctx, core.HLSRequest{SessionID: "chaos-dv8-seek-" + tc.name, InputURL: e.url("source-" + tc.name + ".mp4"), Info: *info, Decision: d, Protocol: core.ProtocolHLS, SegmentDuration: 2 * time.Second, StartOffset: 2 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer seekHS.Close()
+			seekInit := fetch(t, seekHS, InitSegment)
+			dvChaosVerify(t, e, info, dovi, seekInit, fetch(t, seekHS, 0), tc.compat, tc.transfer, "")
+		})
+	}
 }

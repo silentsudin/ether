@@ -442,7 +442,24 @@ func (d *dvRun) findLocked(pts int64) ([]byte, error) {
 		}
 	}
 	if best < 0 || bestDiff > int64(dvPTSMatchWindow) {
-		return nil, fmt.Errorf("no Dolby Vision metadata near presentation time %s (nearest %s away)", time.Duration(pts), time.Duration(bestDiff))
+		// The encoder's frame timing can differ from the source's sample PTS:
+		// FFmpeg fills variable-frame-rate gaps by duplicating frames and can
+		// extend past the source's last RPU (for example trailing frames beyond
+		// an MP4 edit-list duration). Those frames have no exact RPU; accept the
+		// nearest one when it lies within the surrounding source frame interval
+		// (the gap that the encoder filled), not an arbitrary distance away.
+		var gap int64
+		switch {
+		case i == 0 && len(d.rpus) > 1:
+			gap = d.rpus[1].pts - d.rpus[0].pts
+		case i >= len(d.rpus) && len(d.rpus) > 1:
+			gap = d.rpus[len(d.rpus)-1].pts - d.rpus[len(d.rpus)-2].pts
+		case i > 0 && i < len(d.rpus):
+			gap = d.rpus[i].pts - d.rpus[i-1].pts
+		}
+		if best < 0 || bestDiff > gap+int64(dvPTSMatchWindow) {
+			return nil, fmt.Errorf("no Dolby Vision metadata near presentation time %s (nearest %s away)", time.Duration(pts), time.Duration(bestDiff))
+		}
 	}
 	return d.rpus[best].nal, nil
 }
@@ -486,7 +503,10 @@ func dvSidecarArgs(s runSpec) ([]string, error) {
 	}
 	args = append(args, "-i", s.Input,
 		"-map", inputStream(s, v), "-an", "-sn", "-dn",
-		"-c:v", "copy", "-tag:v", "hvc1", "-avoid_negative_ts", "disabled", "-use_editlist", "0",
+		// The sidecar's own init is never delivered: use the hev1 sample entry
+		// so FFmpeg writes the full hvcC when the source is MP4/HEV1 (with
+		// hvc1 the muxer leaves an empty hvcC for in-band parameter sets).
+		"-c:v", "copy", "-tag:v", "hev1", "-avoid_negative_ts", "disabled", "-use_editlist", "0",
 		// Group by time instead of keyframes: with edit lists disabled,
 		// frag_keyframe writes one sample per fragment on streams whose first
 		// packets have a negative DTS. Two-second fragments keep the dovi_tool

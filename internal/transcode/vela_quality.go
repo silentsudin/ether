@@ -236,7 +236,11 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 			supplemental := ""
 			if convertVariant {
 				rungDR = rangeDV
-				supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+				brand := "db1p"
+				if t, ok := dvTargetFor(v); ok {
+					brand = t.brand()
+				}
+				supplemental = dv8Supplemental(v.DolbyVisionLevel, brand)
 			}
 			id := fmt.Sprintf("%dp%dk-%s-%s", step.height, videoKbps, stepCodec, rungDR)
 			if slices.ContainsFunc(out, func(q core.QualityVariant) bool { return q.Rung.ID == id }) {

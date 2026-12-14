@@ -379,9 +379,17 @@ func plainVideoRangeType(stream *core.StreamInfo) (string, bool) {
 // Dolby Vision metadata. Without this, a required VideoRangeType condition
 // stays unknown on the output and a playable title is refused.
 func stampEncodedVideoRange(s *core.StreamInfo, d core.Decision) {
+	// Capture the delivered Dolby Vision target from the source facts before
+	// the encode path clears them below (DV7 and DV8.1 retain 8.1, DV8.4 keeps
+	// its HLG base and 8.4 compatibility).
+	dvOut, dvTarget := transcode.OutputDolbyVision(s)
 	if d.VideoCopy {
 		if d.ConvertDolbyVision {
-			*s = transcode.OutputDV81(s)
+			if dvTarget {
+				*s = dvOut
+			} else {
+				*s = transcode.OutputDV81(s)
+			}
 			return
 		}
 		if !d.StripDolbyVision {
@@ -423,8 +431,26 @@ func stampEncodedVideoRange(s *core.StreamInfo, d core.Decision) {
 			s.PixelFormat = "p010le"
 		}
 		if d.ConvertDolbyVision && strings.EqualFold(d.VideoCodec, "hevc") && s.DolbyVisionLevel > 0 {
-			*s = transcode.OutputDV81(s)
+			// Merge only the delivered Dolby Vision facts; the encode has just
+			// set the codec profile, pixel format, bit depth and transfer.
+			out := transcode.OutputDV81(s)
+			if dvTarget {
+				out = dvOut
+			}
+			s.DolbyVision = out.DolbyVision
+			s.DolbyVisionProfile, s.DolbyVisionCompatibilityID = out.DolbyVisionProfile, out.DolbyVisionCompatibilityID
 			s.DolbyVisionVersion = "1.0"
+			s.ProbedDolbyVisionProfile = nil
+			s.DolbyVisionConfigurationPresent = out.DolbyVisionConfigurationPresent
+			s.DolbyVisionBLCompatibilityIDPresent = out.DolbyVisionBLCompatibilityIDPresent
+			s.DolbyVisionBLPresent, s.DolbyVisionELPresent, s.DolbyVisionRPUPresent = out.DolbyVisionBLPresent, out.DolbyVisionELPresent, out.DolbyVisionRPUPresent
+			s.CodecTag = out.CodecTag
+			if out.ColorTransfer != "" {
+				s.ColorTransfer = out.ColorTransfer
+			}
+			if !strings.HasPrefix(s.CodecString, "hvc1.") {
+				s.CodecString = ""
+			}
 			s.HDR10Plus = &no
 		}
 		return
@@ -470,9 +496,13 @@ func applyProfileRangeCaps(caps core.ClientCaps) core.ClientCaps {
 			listed = noteProfileRange(&caps, cond) || listed
 			if hevcFMP4 && caps.Protocol != "vela" && !caps.ExplicitNoHDR && strings.EqualFold(cond.Property, "VideoRangeType") &&
 				(strings.EqualFold(cond.Operator, "Equals") || strings.EqualFold(cond.Operator, "EqualsAny") ||
-					strings.EqualFold(cond.Operator, "NotEquals") && strings.Contains(cond.Value, "|")) &&
-				(profileEqualsAny("DOVIWithHDR10", cond.Value) || profileEqualsAny("DOVIWithHDR10Plus", cond.Value)) {
-				caps.DV81Declared = true
+					strings.EqualFold(cond.Operator, "NotEquals") && strings.Contains(cond.Value, "|")) {
+				if profileEqualsAny("DOVIWithHDR10", cond.Value) || profileEqualsAny("DOVIWithHDR10Plus", cond.Value) {
+					caps.DV81Declared = true
+				}
+				if profileEqualsAny("DOVIWithHLG", cond.Value) {
+					caps.DV84Declared = true
+				}
 			}
 		}
 		if videoCodec && !hasRangeCond {

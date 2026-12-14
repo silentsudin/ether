@@ -319,7 +319,7 @@ func TestDVSidecarArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"-c:v copy", "-tag:v hvc1", "-use_editlist 0", "-frag_duration 2000000", "-ss 3", "-start_at_zero -copyts", "pipe:1"} {
+	for _, want := range []string{"-c:v copy", "-tag:v hev1", "-use_editlist 0", "-frag_duration 2000000", "-ss 3", "-start_at_zero -copyts", "pipe:1"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("sidecar args lack %q: %s", want, joined)
 		}
@@ -337,5 +337,103 @@ func TestDVSidecarArgs(t *testing.T) {
 		if _, err := dvSidecarArgs(c); err == nil {
 			t.Errorf("sidecar args accepted %+v", c)
 		}
+	}
+}
+
+func TestDolbyVisionRetentionTargets(t *testing.T) {
+	cases := []struct {
+		name       string
+		info       core.MediaInfo
+		compat     int
+		base       string
+		wantTarget bool
+	}{
+		{"DV7 FEL", dv7QualityInfo(2160), 1, rangeHDR10, true},
+		{"DV8.1", dv8QualityInfo(1, 1080), 1, rangeHDR10, true},
+		{"DV8.4", dv8QualityInfo(4, 1080), 4, rangeHLG, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target, ok := dvTargetFor(tc.info.Video())
+			if ok != tc.wantTarget || target.Compat != tc.compat || target.Base != tc.base {
+				t.Fatalf("target = %+v ok=%v, want compat %d base %q", target, ok, tc.compat, tc.base)
+			}
+			if compat, ok := DolbyVisionRetentionCompat(tc.info.Video()); !ok || compat != tc.compat {
+				t.Fatalf("compat = %d ok=%v", compat, ok)
+			}
+			out, ok := OutputDolbyVision(tc.info.Video())
+			if !ok || out.DolbyVisionProfile != 8 || out.DolbyVisionCompatibilityID != tc.compat || out.CodecTag != "hvc1" {
+				t.Fatalf("output = %+v ok=%v", out, ok)
+			}
+			if tc.compat == 4 && out.ColorTransfer != "arib-std-b67" {
+				t.Fatalf("8.4 transfer = %q", out.ColorTransfer)
+			}
+			if tc.compat == 1 && out.ColorTransfer != "smpte2084" {
+				t.Fatalf("8.1 transfer = %q", out.ColorTransfer)
+			}
+		})
+	}
+	for _, info := range []core.MediaInfo{
+		func() core.MediaInfo {
+			i := dv7QualityInfo(2160)
+			i.Streams[0].DolbyVisionProfile, i.Streams[0].DolbyVisionCompatibilityID = 8, 2
+			return i
+		}(),
+		func() core.MediaInfo { i := dv7QualityInfo(2160); i.Streams[0].DolbyVision = false; return i }(),
+		func() core.MediaInfo {
+			i := dv8QualityInfo(4, 1080)
+			i.Streams[0].ColorTransfer = "smpte2084"
+			return i
+		}(),
+	} {
+		if _, ok := OutputDolbyVision(info.Video()); ok {
+			t.Fatalf("non-retainable source accepted: %+v", info.Video())
+		}
+	}
+}
+
+func TestPatchDolbyVisionInitCompat4(t *testing.T) {
+	e := mkBox("hvc1", [][]byte{
+		make([]byte, 6), u16(1), make([]byte, 16), u16(1920), u16(1080), make([]byte, 50),
+		mkBox("hvcC", func() []byte { h := make([]byte, 23); h[0] = 1; h[21] = 3; return h }()),
+	}...)
+	in := testInit("vide", 90000, 0, e)
+	_, out, err := patchDolbyVisionInit(in, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.Index(out, []byte("dvvC"))
+	if idx < 0 {
+		t.Fatal("no dvvC")
+	}
+	if len(out) < idx+8+24 || out[idx+4+4] != 4<<4 {
+		t.Fatalf("dvvC compat byte = %#x, want %#x", out[idx+8], byte(4<<4))
+	}
+	if _, _, err := patchDolbyVisionInit(in, 3, 2); err == nil {
+		t.Fatal("invalid compatibility ID accepted")
+	}
+}
+
+func TestDVFindLockedCoversVFRGapAndTailFill(t *testing.T) {
+	nal := func(b byte) []byte { return []byte{0x7c, 0x01, b} }
+	d := &dvRun{rpus: []dvRPUEntry{
+		{pts: 0, nal: nal(1)}, {pts: 41666667, nal: nal(2)},
+		// A two-frame VFR gap, like trailing frames beyond an edit-list duration.
+		{pts: 166666667, nal: nal(3)}, {pts: 291666667, nal: nal(4)},
+	}}
+	cases := []struct {
+		pts  int64
+		want byte
+	}{
+		{0, 1}, {41666667, 2}, {145000000, 3}, {170000000, 3}, {208333334, 3}, {280000000, 4}, {300000000, 4}, {340000000, 4},
+	}
+	for _, tc := range cases {
+		got, err := d.findLocked(tc.pts)
+		if err != nil || len(got) != 3 || got[2] != tc.want {
+			t.Errorf("findLocked(%d) = %v, %v; want rpu %d", tc.pts, got, err, tc.want)
+		}
+	}
+	if _, err := d.findLocked(600000000); err == nil {
+		t.Fatal("findLocked accepted a timestamp far outside the source RPU range")
 	}
 }

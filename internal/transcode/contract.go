@@ -98,7 +98,10 @@ func contractOf(info core.MediaInfo, d core.Decision) (*videoContract, bool) {
 		return nil, false
 	}
 	if d.ConvertDolbyVision {
-		output := OutputDV81(v)
+		output, ok := OutputDolbyVision(v)
+		if !ok {
+			output = OutputDV81(v)
+		}
 		v = &output
 	}
 	src := pictureOf(v)

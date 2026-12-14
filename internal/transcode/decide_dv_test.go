@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -128,5 +129,72 @@ func TestDecideDolbyVision81ConversionCPUOnly(t *testing.T) {
 	no81.DV81Declared = false
 	if d := Decide(info, no81, forced, cpu); d.VideoCodec != "h264" || !d.ToneMap || d.ConvertDolbyVision {
 		t.Fatalf("DV7 without 8.1 CPU plan changed: %+v", d)
+	}
+}
+
+func TestDecideDolbyVisionRetentionDV81AndDV84(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		info       core.MediaInfo
+		compat     int
+		brand      string
+		videoRange string
+	}{
+		{"DV8.1", dv8QualityInfo(1, 1080), 1, "db1p", "PQ"},
+		{"DV8.4", dv8QualityInfo(4, 1080), 4, "db4h", "HLG"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := velaDVCaps()
+			caps.Containers = []string{"mkv", "mp4"}
+			opts := allow()
+			opts.Protocol = core.ProtocolHLS
+			opts.DirectPlay, opts.DirectStream = false, false
+
+			// Copy/remux preserves the source profile without marking it as a
+			// conversion; only the encode path attaches RPUs to new pictures.
+			copyOpts := opts
+			copyOpts.DirectStream = true
+			if d := Decide(tc.info, caps, copyOpts, Policy{DolbyVisionConversion: true}); d.Kind != core.DecisionRemux || !d.VideoCopy || d.ConvertDolbyVision || d.StripDolbyVision {
+				t.Fatalf("copy plan = %+v", d)
+			}
+
+			for _, pol := range []Policy{
+				{HEVCEncoder: true, HEVCHardware: true, DolbyVisionConversion: true},
+				{HEVCSoftware: true, DolbyVisionConversion: true},
+			} {
+				d := Decide(tc.info, caps, opts, pol)
+				if d.Kind != core.DecisionTranscode || d.VideoCopy || d.VideoCodec != "hevc" || d.ToneMap || !d.ConvertDolbyVision || d.Container != ContainerFMP4 {
+					t.Fatalf("encode plan (%+v) = %+v", pol, d)
+				}
+				attrs := HLSVariantAttributes(tc.info, d)
+				if !strings.Contains(attrs, `SUPPLEMENTAL-CODECS="dvh1.08.06/`+tc.brand+`"`) || !strings.Contains(attrs, ",VIDEO-RANGE="+tc.videoRange) {
+					t.Fatalf("encode attrs (%+v) = %s", pol, attrs)
+				}
+				out, ok := OutputDolbyVision(tc.info.Video())
+				if !ok || out.DolbyVisionCompatibilityID != tc.compat || out.DolbyVisionProfile != 8 {
+					t.Fatalf("output facts = %+v ok=%v", out, ok)
+				}
+				if tc.compat == 4 && out.ColorTransfer != "arib-std-b67" {
+					t.Fatalf("8.4 output transfer = %q", out.ColorTransfer)
+				}
+			}
+
+			// Omission of this exact variant declaration keeps the base layer
+			// without Dolby Vision; it must not convert under the other one.
+			noDecl := caps
+			if tc.compat == 4 {
+				noDecl.DV84Declared = false
+			} else {
+				noDecl.DV81Declared = false
+			}
+			hw := Policy{HEVCEncoder: true, HEVCHardware: true, DolbyVisionConversion: true}
+			if d := Decide(tc.info, noDecl, opts, hw); d.ConvertDolbyVision {
+				t.Fatalf("%s without declaration converted: %+v", tc.name, d)
+			}
+			cpu := Policy{HEVCSoftware: true, DolbyVisionConversion: true}
+			if d := Decide(tc.info, noDecl, opts, cpu); d.ConvertDolbyVision || !d.ToneMap || d.VideoCodec != "h264" {
+				t.Fatalf("%s CPU without declaration = %+v", tc.name, d)
+			}
+		})
 	}
 }

@@ -935,17 +935,26 @@ func applyLimitation(c *frontend.ClientCaps, a map[string]string) string {
 		}
 	case scope == "videoCodec" && strings.EqualFold(name, "video.DOVIProfile"):
 		profiles := strings.FieldsFunc(val, func(c rune) bool { return c == ',' || c == '|' })
-		if strings.EqualFold(typ, "match") && slices.ContainsFunc(profiles, func(value string) bool { return strings.TrimSpace(value) == "8.1" }) &&
-			(a["scopeName"] == "*" || normalizeCodec(a["scopeName"]) == "hevc") &&
+		if strings.EqualFold(typ, "match") && (a["scopeName"] == "*" || normalizeCodec(a["scopeName"]) == "hevc") &&
 			(a["protocol"] == "" || strings.EqualFold(a["protocol"], frontend.ProtocolHLS)) {
-			c.DV81Declared = true
-			c.DolbyVision = true
+			if slices.ContainsFunc(profiles, func(value string) bool { return strings.TrimSpace(value) == "8.1" }) {
+				c.DV81Declared = true
+				c.DolbyVision = true
+			}
+			if slices.ContainsFunc(profiles, func(value string) bool { return strings.TrimSpace(value) == "8.4" }) {
+				c.DV84Declared = true
+				c.DolbyVision = true
+			}
 		}
 		if strings.EqualFold(typ, "notMatch") {
 			if val == "8.1" || val == "8" || val == "*" || val == "" {
 				c.DV81Declared = false
 			}
+			if val == "8.4" {
+				c.DV84Declared = false
+			}
 			if val == "*" || val == "" {
+				c.DV84Declared = false
 				c.DolbyVision = false
 			} else if numErr == nil && n > 0 {
 				// A profile-specific refusal must not disable other supported

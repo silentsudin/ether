@@ -1220,7 +1220,13 @@ func Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	} else if keepHDR {
 		parts = append(parts, "keeping HDR")
 		if d.ConvertDolbyVision {
-			parts = append(parts, "Dolby Vision converted to profile 8.1")
+			if t, ok := dvTargetFor(v); ok && t.Compat == 4 {
+				parts = append(parts, "Dolby Vision retained as profile 8.4")
+			} else if v != nil && v.DolbyVisionProfile == 7 {
+				parts = append(parts, "Dolby Vision converted to profile 8.1")
+			} else {
+				parts = append(parts, "Dolby Vision retained as profile 8.1")
+			}
 		}
 	}
 	if d.BurnSubtitles {

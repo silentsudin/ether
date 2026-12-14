@@ -2445,11 +2445,11 @@ func filterGraph(args []string) string {
 }
 
 func hdrX265Params(outRange string) string {
-	trc := "smpte2084"
 	if outRange == rangeHLG {
-		trc = "arib-std-b67"
+		// hdr10-opt targets PQ HDR10 only; x265 disables it for HLG and warns.
+		return ":repeat-headers=1:colorprim=bt2020:colormatrix=bt2020nc:transfer=arib-std-b67"
 	}
-	return ":hdr10-opt=1:repeat-headers=1:colorprim=bt2020:colormatrix=bt2020nc:transfer=" + trc
+	return ":hdr10-opt=1:repeat-headers=1:colorprim=bt2020:colormatrix=bt2020nc:transfer=smpte2084"
 }
 
 // videoBitrate is the video share of a transcode decision's bitrate.

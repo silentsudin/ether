@@ -126,3 +126,39 @@ func TestDolbyVisionConvertedRemuxCarries81(t *testing.T) {
 		}
 	}
 }
+
+func TestPlexDOVIProfile84Declaration(t *testing.T) {
+	c := core.ClientCaps{Product: "Plex", Platform: "tvOS", DolbyVision: true, DVProfiles: []int{5, 8}}
+	applyLimitation(&c, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "match", "value": "8.4", "protocol": "hls"})
+	if !c.DV84Declared || c.DV81Declared || !c.DolbyVision {
+		t.Fatalf("match 8.4 caps = DV81:%v DV84:%v DV:%v", c.DV81Declared, c.DV84Declared, c.DolbyVision)
+	}
+	applyLimitation(&c, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "notMatch", "value": "8.4", "protocol": "hls"})
+	if c.DV84Declared || !c.DolbyVision {
+		t.Fatalf("notMatch 8.4 caps = DV84:%v DV:%v", c.DV84Declared, c.DolbyVision)
+	}
+	applyLimitation(&c, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "match", "value": "8.1", "protocol": "hls"})
+	applyLimitation(&c, map[string]string{"scope": "videoCodec", "scopeName": "*", "name": "video.DOVIProfile", "type": "notMatch", "value": "*", "protocol": "hls"})
+	if c.DV81Declared || c.DV84Declared || c.DolbyVision {
+		t.Fatalf("notMatch * caps = DV81:%v DV84:%v DV:%v", c.DV81Declared, c.DV84Declared, c.DolbyVision)
+	}
+}
+
+func TestDolbyVisionRetainedTranscodeCarries84(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.playback.info.Streams = append([]core.StreamInfo(nil), sampleInfo.Streams...)
+	f.playback.info.Streams[0] = core.StreamInfo{Index: 0, Type: "video", Codec: "hevc", Profile: "Main 10", BitDepth: 10, Width: 1920, Height: 1080, ColorTransfer: "arib-std-b67", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc", DolbyVision: true, DolbyVisionProfile: 8, DolbyVisionLevel: 3, DolbyVisionCompatibilityID: 4, DolbyVisionVersion: "1.0", DolbyVisionBLPresent: model.Ptr(true), DolbyVisionELPresent: model.Ptr(false), DolbyVisionRPUPresent: model.Ptr(true)}
+	f.trans.decision = core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, VideoCodec: "hevc", AudioCopy: true, Container: "mp4", ConvertDolbyVision: true, MaxHeight: 1080, AudioStream: 1, AudioCodec: "aac"}
+	mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550&directStream=1", jsonAccept...))
+	md := mc["Metadata"].([]any)[0].(map[string]any)
+	media := md["Media"].([]any)[0].(map[string]any)
+	part := media["Part"].([]any)[0].(map[string]any)
+	v := part["Stream"].([]any)[0].(map[string]any)
+	want := map[string]any{"DOVIPresent": true, "DOVIProfile": float64(8), "DOVILevel": float64(3), "DOVIBLCompatID": float64(4), "DOVIVersion": "1.0", "DOVIBLPresent": true, "DOVIELPresent": false, "DOVIRPUPresent": true, "codec": "hevc", "bitDepth": float64(10), "colorTrc": "arib-std-b67"}
+	for key, value := range want {
+		if got, ok := v[key]; !ok || !reflect.DeepEqual(got, value) {
+			t.Errorf("%s=%v present=%v, want %v (stream=%v)", key, got, ok, value, v)
+		}
+	}
+}

@@ -57,7 +57,10 @@ func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 	videoRange, supplemental := "", ""
 	if v := info.Video(); v != nil {
 		if d.VideoCopy && d.ConvertDolbyVision {
-			output := OutputDV81(v)
+			output, ok := OutputDolbyVision(v)
+			if !ok {
+				output = OutputDV81(v)
+			}
 			v = &output
 		}
 		codec, profile, depth, height := v.Codec, v.Profile, v.BitDepth, v.Height
@@ -79,8 +82,16 @@ func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 				}
 			}
 			if d.ConvertDolbyVision && codec == "hevc" && v.DolbyVisionLevel > 0 {
-				videoRange = "PQ"
-				supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+				if t, ok := dvTargetFor(v); ok {
+					videoRange = "PQ"
+					if t.Base == rangeHLG {
+						videoRange = "HLG"
+					}
+					supplemental = dv8Supplemental(v.DolbyVisionLevel, t.brand())
+				} else {
+					videoRange = "PQ"
+					supplemental = dv8Supplemental(v.DolbyVisionLevel, "db1p")
+				}
 			}
 		} else if !d.ToneMap {
 			switch encodedRange(v) {

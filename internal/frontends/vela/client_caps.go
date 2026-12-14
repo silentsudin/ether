@@ -119,6 +119,7 @@ func velaDolbyVisionProfiles(cc *frontend.ClientCaps, c client) {
 		return
 	}
 	cc.DV81Declared = slices.Contains(*c.DolbyVisionProfiles, "8.1")
+	cc.DV84Declared = slices.Contains(*c.DolbyVisionProfiles, "8.4")
 	if cc.DVProfilesForced || len(cc.DVProfiles) > 0 {
 		return
 	}

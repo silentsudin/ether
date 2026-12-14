@@ -25,6 +25,7 @@ import (
 	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // Decision codes. PMS documents the classes (1xxx ok, 2xxx general error,
@@ -2282,8 +2283,12 @@ func applyStreamDecision(st model.Stream, src frontend.StreamInfo, dec frontend.
 				st.ColorTrc, st.ColorPrimaries, st.ColorSpace = "bt709", "", ""
 			}
 			if dec.ConvertDolbyVision && dec.VideoCodec == "hevc" {
+				compat, _ := transcode.DolbyVisionRetentionCompat(&src)
+				if compat == 0 {
+					compat = 1
+				}
 				st.DOVIPresent, st.DOVIProfile, st.DOVILevel, st.DOVIVersion = model.Ptr(true), 8, src.DolbyVisionLevel, "1.0"
-				st.DOVIBLCompatID, st.DOVIBLPresent, st.DOVIELPresent, st.DOVIRPUPresent = model.Ptr(1), model.Ptr(true), model.Ptr(false), model.Ptr(true)
+				st.DOVIBLCompatID, st.DOVIBLPresent, st.DOVIELPresent, st.DOVIRPUPresent = model.Ptr(compat), model.Ptr(true), model.Ptr(false), model.Ptr(true)
 			}
 		}
 		st.Location = "segments-av"
@@ -2748,7 +2753,11 @@ func (s *Server) masterPlaylist(r *http.Request, entry *transcodeEntry, hs front
 					line += fmt.Sprintf(",CODECS=%q", rg.Codecs)
 				}
 				if rg.SupplementalCodecs != "" {
-					line += fmt.Sprintf(",VIDEO-RANGE=PQ,SUPPLEMENTAL-CODECS=%q", rg.SupplementalCodecs)
+					videoRange := "PQ"
+					if strings.Contains(rg.SupplementalCodecs, "db4h") {
+						videoRange = "HLG"
+					}
+					line += fmt.Sprintf(",VIDEO-RANGE=%s,SUPPLEMENTAL-CODECS=%q", videoRange, rg.SupplementalCodecs)
 				}
 				if rg.FrameRate > 0 {
 					line += fmt.Sprintf(",FRAME-RATE=%.3f", rg.FrameRate)

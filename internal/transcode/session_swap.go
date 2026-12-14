@@ -795,7 +795,10 @@ func adaptDecision(old core.Decision, oldInfo, newInfo core.MediaInfo, container
 		}
 		d.StripDolbyVision = d.VideoCopy && oldRange == rangeHDR10 && newV.DolbyVision && rangeOfDVBase(newV) == rangeHDR10
 		encodeConvert := !d.VideoCopy && d.Kind == core.DecisionTranscode && d.VideoCodec == "hevc" && !d.ToneMap
-		d.ConvertDolbyVision = old.ConvertDolbyVision && dv7Input(newV) && ((old.VideoCopy && d.VideoCopy) || (!old.VideoCopy && encodeConvert))
+		oldTarget, oldOK := dvTargetFor(oldInfo.Video())
+		newTarget, newOK := dvTargetFor(newV)
+		d.ConvertDolbyVision = old.ConvertDolbyVision && oldOK && newOK && oldTarget == newTarget &&
+			((old.VideoCopy && d.VideoCopy) || (!old.VideoCopy && encodeConvert))
 	}
 	var audioNote string
 	d, audioNote = preserveAudio(d, oldA, newA)

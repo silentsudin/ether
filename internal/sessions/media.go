@@ -1523,8 +1523,13 @@ func writeRungVariant(body *strings.Builder, rung core.HLSRung, withRange bool) 
 	if withRange || rung.SupplementalCodecs != "" {
 		videoRange := "SDR"
 		switch rung.DynamicRange {
-		case "hdr10", "dv":
+		case "hdr10":
 			videoRange = "PQ"
+		case "dv":
+			videoRange = "PQ"
+			if strings.Contains(rung.SupplementalCodecs, "db4h") {
+				videoRange = "HLG"
+			}
 		case "hlg":
 			videoRange = "HLG"
 		}

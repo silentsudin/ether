@@ -38,7 +38,7 @@ func dvInitFromInit(init []byte) (dv81Init, error) {
 		return dv81Init{}, err
 	}
 	for _, entry := range entries {
-		if entry.box.typ != "hvc1" {
+		if entry.box.typ != "hvc1" && entry.box.typ != "hev1" {
 			continue
 		}
 		hvcc, ok := entry.child(init, "hvcC")
@@ -57,13 +57,24 @@ func dvInitFromInit(init []byte) (dv81Init, error) {
 		}
 		return dv81Init{}, errors.New("Dolby Vision conversion needs a mappable video track")
 	}
-	return dv81Init{}, errors.New("Dolby Vision conversion needs an hvc1 video track")
+	return dv81Init{}, errors.New("Dolby Vision conversion needs an HEVC video track")
 }
 
 // patchDV81Init rewrites the video sample entry's Dolby Vision configuration
 // as single-layer profile 8.1 (base layer compatibility 1) and returns what
 // the segment rewriter needs: the video track id and NAL length field size.
 func patchDV81Init(init []byte, level int) (dv81Init, []byte, error) {
+	return patchDolbyVisionInit(init, level, 1)
+}
+
+// patchDolbyVisionInit rewrites the video sample entry's Dolby Vision
+// configuration to single-layer profile 8 with compatibility ID 1 (HDR10 base,
+// 8.1) or 4 (HLG base, 8.4). It also adds the dby1 fMP4 brand and removes the
+// profile 7/8.4 configuration boxes and enhancement-layer (hvcE) box.
+func patchDolbyVisionInit(init []byte, level int, compat int) (dv81Init, []byte, error) {
+	if compat != 1 && compat != 4 {
+		return dv81Init{}, nil, errors.New("Dolby Vision conversion needs compatibility ID 1 or 4")
+	}
 	// Dolby Vision fMP4 carries the dby1 compatible brand (Eventide's working
 	// client proxy adds it; ffprobe's DV fMP4 fixtures carry it too).
 	init = withDby1Brand(init)
@@ -92,8 +103,8 @@ func patchDV81Init(init []byte, level int) (dv81Init, []byte, error) {
 		p := box[8:]
 		// DOVIDecoderConfigurationRecord: dv_version_major=1, minor=0;
 		// profile 8, level; rpu present, no enhancement layer, base present;
-		// base-layer signal compatibility id 1 (HDR10).
-		p[0], p[2], p[3], p[4] = 1, 8<<1|byte(level>>5), byte(level<<3)|5, 1<<4
+		// base-layer signal compatibility id 1 (HDR10) or 4 (HLG).
+		p[0], p[2], p[3], p[4] = 1, 8<<1|byte(level>>5), byte(level<<3)|5, byte(compat)<<4
 		// Rebuild the sample entry with only the base-layer children plus the
 		// 8.1 dvvC: drop profile 7/8.4 configuration boxes and the enhancement
 		// layer configuration (hvcE) whose EL NALs the segment rewriter drops.
@@ -203,23 +214,103 @@ func convertRPUs(ctx context.Context, runner Runner, tool, dir string, input []b
 	return units, nil
 }
 
-// OutputDV81 describes the delivered video in manifests and client profile
-// checks without changing the source facts used to build the FFmpeg command.
-func OutputDV81(v *core.StreamInfo) core.StreamInfo {
+// dvTarget is the single-layer profile 8 variant an encoded stream can carry
+// for a Dolby Vision source: compatibility ID 1 (HDR10 base, 8.1) or 4 (HLG
+// base, 8.4).
+type dvTarget struct {
+	Compat int
+	Base   string
+}
+
+func (t dvTarget) brand() string {
+	if t.Compat == 4 {
+		return "db4h"
+	}
+	return "db1p"
+}
+
+// dvTargetFor reports whether v is a Dolby Vision HEVC source whose base layer
+// and RPUs can be retained through an encode as a profile 8 variant:
+//   - profile 7 (Blu-ray, HDR10 base, compatibility 6) -> profile 8.1
+//   - profile 8.1 (HDR10 base, compatibility 1) -> profile 8.1
+//   - profile 8.4 (HLG base, compatibility 4) -> profile 8.4
+func dvTargetFor(v *core.StreamInfo) (dvTarget, bool) {
+	if v == nil || !v.DolbyVision || v.Codec != "hevc" || v.DolbyVisionLevel < 1 || v.DolbyVisionLevel > 63 ||
+		(v.DolbyVisionBLPresent != nil && !*v.DolbyVisionBLPresent) ||
+		(v.DolbyVisionRPUPresent != nil && !*v.DolbyVisionRPUPresent) {
+		return dvTarget{}, false
+	}
+	base := rangeOfDVBase(v)
+	switch v.DolbyVisionProfile {
+	case 7:
+		if v.DolbyVisionCompatibilityID == 6 && base == rangeHDR10 {
+			return dvTarget{Compat: 1, Base: rangeHDR10}, true
+		}
+	case 8:
+		switch v.DolbyVisionCompatibilityID {
+		case 1:
+			if base == rangeHDR10 {
+				return dvTarget{Compat: 1, Base: rangeHDR10}, true
+			}
+		case 4:
+			if base == rangeHLG {
+				return dvTarget{Compat: 4, Base: rangeHLG}, true
+			}
+		}
+	}
+	return dvTarget{}, false
+}
+
+// outputDolbyVision describes the delivered picture for a target variant.
+func outputDolbyVision(v *core.StreamInfo, t dvTarget) core.StreamInfo {
 	out := *v
 	yes, no := true, false
 	out.DolbyVision = true
-	out.DolbyVisionProfile, out.DolbyVisionCompatibilityID = 8, 1
+	out.DolbyVisionProfile, out.DolbyVisionCompatibilityID = 8, t.Compat
 	out.DolbyVisionVersion = "1.0"
 	out.ProbedDolbyVisionProfile = nil
 	out.DolbyVisionConfigurationPresent = &yes
 	out.DolbyVisionBLPresent, out.DolbyVisionELPresent, out.DolbyVisionRPUPresent = &yes, &no, &yes
 	out.DolbyVisionBLCompatibilityIDPresent = &yes
-	out.ColorTransfer, out.CodecTag = "smpte2084", "hvc1"
+	out.CodecTag = "hvc1"
+	if t.Compat == 4 {
+		out.ColorTransfer = "arib-std-b67"
+		out.HDR10Plus = nil
+	} else {
+		out.ColorTransfer = "smpte2084"
+	}
 	if !strings.HasPrefix(out.CodecString, "hvc1.") {
 		out.CodecString = ""
 	}
 	return out
+}
+
+// OutputDV81 describes a delivered profile 8.1 stream in manifests and client
+// profile checks without changing the source facts used to build the FFmpeg
+// command.
+func OutputDV81(v *core.StreamInfo) core.StreamInfo {
+	return outputDolbyVision(v, dvTarget{Compat: 1, Base: rangeHDR10})
+}
+
+// OutputDolbyVision describes the profile 8 stream an encode retains for v:
+// 8.1 for HDR10-base sources and 8.4 for HLG-base sources. It reports false
+// when v has no retainable target.
+func OutputDolbyVision(v *core.StreamInfo) (core.StreamInfo, bool) {
+	t, ok := dvTargetFor(v)
+	if !ok {
+		return core.StreamInfo{}, false
+	}
+	return outputDolbyVision(v, t), true
+}
+
+// DolbyVisionRetentionCompat reports the profile 8 compatibility ID an encode
+// retains for v (1 or 4), and false when v has no retainable target.
+func DolbyVisionRetentionCompat(v *core.StreamInfo) (int, bool) {
+	t, ok := dvTargetFor(v)
+	if !ok {
+		return 0, false
+	}
+	return t.Compat, true
 }
 
 func replaceDVFile(path string, write func(io.Writer) error) error {
@@ -266,13 +357,16 @@ func canConvertDV81(v *core.StreamInfo, caps core.ClientCaps, opts core.DecideOp
 	return hdr10BaseReason(&output, caps, opts) == ""
 }
 
-// canConvertDV81Encoded gates a re-encode that keeps Dolby Vision as 8.1.
-// The encoder creates new pictures, so the server attaches converted RPUs to
-// them; unlike a copy, this applies even when the client also accepts
-// profile 7 (it cannot receive 7 from a new encode). The caller must have
-// selected HEVC and an HDR-preserving output.
+// canConvertDV81Encoded gates a re-encode that keeps Dolby Vision in the
+// delivered profile 8 variant: DV7 converts to 8.1, existing DV8.1 and DV8.4
+// keep their profile/RPU (their base layer is re-encoded). The encoder creates
+// new pictures, so the server attaches the RPUs to them; unlike a copy, this
+// applies even when the client also accepts profile 7 (it cannot receive 7
+// from a new encode). The caller must have selected HEVC and an HDR-preserving
+// output.
 func canConvertDV81Encoded(v *core.StreamInfo, caps core.ClientCaps, opts core.DecideOptions) bool {
-	if !dv7Input(v) || caps.DolbyVisionBaseOnly || caps.ExplicitNoHDR || !caps.DolbyVision ||
+	target, ok := dvTargetFor(v)
+	if !ok || caps.DolbyVisionBaseOnly || caps.ExplicitNoHDR || !caps.DolbyVision ||
 		(caps.DVProfilesExplicit && len(caps.DVProfiles) == 0) ||
 		(len(caps.DVProfiles) > 0 && !slices.Contains(caps.DVProfiles, 8)) ||
 		!caps.HDR10 || (len(caps.VideoCodecs) > 0 && !caps.SupportsVideo("hevc")) ||
@@ -281,16 +375,25 @@ func canConvertDV81Encoded(v *core.StreamInfo, caps core.ClientCaps, opts core.D
 		return false
 	}
 	declared := caps.DV81Declared
+	variant := "8.1"
+	if target.Compat == 4 {
+		declared, variant = caps.DV84Declared, "8.4"
+	}
 	if len(caps.DVProfileVariants) > 0 {
-		declared = slices.Contains(caps.DVProfileVariants, "8.1")
+		declared = slices.Contains(caps.DVProfileVariants, variant)
 	}
 	if !declared {
 		return false
 	}
-	output := OutputDV81(v)
+	output := outputDolbyVision(v, target)
 	opts.DirectPlay = false
 	caps.DVProfiles = []int{8}
-	caps.DVProfileVariants = []string{"8.1"}
+	caps.DVProfileVariants = []string{variant}
+	if target.Compat == 4 {
+		// HLG has no HDR10-base quirk path; mirror the copy rule: the client
+		// must accept the 8.4 variant.
+		return supportsDVStream(caps, &output, false)
+	}
 	return hdr10BaseReason(&output, caps, opts) == ""
 }
 
@@ -299,15 +402,12 @@ func canConvertDV81Encoded(v *core.StreamInfo, caps core.ClientCaps, opts core.D
 // compatible HDR10 base (profile 7 is always HDR10 in practice) or missing
 // layer facts are not converted.
 func dv7Input(v *core.StreamInfo) bool {
-	return v != nil && v.DolbyVision && v.Codec == "hevc" && v.DolbyVisionProfile == 7 &&
-		v.DolbyVisionCompatibilityID == 6 && rangeOfDVBase(v) == rangeHDR10 &&
-		v.DolbyVisionLevel > 0 && v.DolbyVisionLevel <= 63 &&
-		(v.DolbyVisionBLPresent == nil || *v.DolbyVisionBLPresent) &&
-		(v.DolbyVisionRPUPresent == nil || *v.DolbyVisionRPUPresent)
+	t, ok := dvTargetFor(v)
+	return ok && v.DolbyVisionProfile == 7 && t.Compat == 1
 }
 
-// ensureDV81Init makes the run's init segment declare profile 8.1 before any
-// segment carrying converted RPUs is published. It re-checks the file because
+// ensureDV81Init makes the run's init segment declare the target profile 8
+// variant before any segment carrying converted or retained RPUs is published. It re-checks the file because
 // chunked/re-initialized runs can rewrite the run init after the first patch.
 func (s *Session) ensureDV81Init(r *run) (dv81Init, error) {
 	initPath := filepath.Join(r.spec.Dir, r.spec.InitName)
@@ -332,11 +432,14 @@ func (s *Session) ensureDV81Init(r *run) (dv81Init, error) {
 			break
 		}
 	}
-	level := 0
+	level, compat := 0, 1
 	if v := r.spec.Info.Video(); v != nil {
 		level = v.DolbyVisionLevel
+		if t, ok := dvTargetFor(v); ok {
+			compat = t.Compat
+		}
 	}
-	config, updated, err := patchDV81Init(init, level)
+	config, updated, err := patchDolbyVisionInit(init, level, compat)
 	if err != nil {
 		return dv81Init{}, err
 	}
